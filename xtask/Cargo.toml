@@ -1,0 +1,15 @@
+[package]
+name = "xtask"
+edition = "2021"
+version = "0.1.0"
+publish = false
+
+# A standalone Cargo workspace root, like `web/` — not a member of the repo's
+# root workspace (which only globs `crates/*`), and not an orchestration
+# concern `scripts/check-deps.py`'s dependency-direction rules apply to.
+[workspace]
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"

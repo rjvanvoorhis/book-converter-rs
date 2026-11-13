@@ -1,0 +1,207 @@
+//! `GetJob`, `ListJobs`, `CancelJob`. Round 5 of the app-layer backlog.
+
+use domain::{
+    ids::JobId,
+    job::{Job, JobError},
+};
+
+use crate::ports::jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError};
+
+/// Returns a single [`Job`].
+pub struct GetJob<R> {
+    repo: R,
+}
+
+impl<R: JobRepository> GetJob<R> {
+    /// Creates the use case over `repo`.
+    pub const fn new(repo: R) -> Self {
+        Self { repo }
+    }
+
+    /// Returns the job with `id`, or `None` if there isn't one.
+    ///
+    /// # Errors
+    /// [`JobRepositoryError`] if the backing store fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::ids::JobId;
+    /// use domain::job::{Job, JobKind};
+    /// use uuid::Uuid;
+    /// use app::ports::jobs::JobRepository;
+    /// use app::testing::InMemoryJobRepository;
+    /// use app::use_cases::job_control::GetJob;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let repo = InMemoryJobRepository::default();
+    /// let id = JobId::from_uuid(Uuid::nil());
+    /// repo.save(&Job::new(id, JobKind::GenerateAudiobook)).await?;
+    ///
+    /// let job = GetJob::new(&repo).run(id).await?;
+    /// assert_eq!(job.unwrap().kind(), JobKind::GenerateAudiobook);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn run(&self, id: JobId) -> Result<Option<Job>, JobRepositoryError> {
+        self.repo.get(id).await
+    }
+}
+
+/// Lists every known [`Job`].
+pub struct ListJobs<R> {
+    repo: R,
+}
+
+impl<R: JobRepository> ListJobs<R> {
+    /// Creates the use case over `repo`.
+    pub const fn new(repo: R) -> Self {
+        Self { repo }
+    }
+
+    /// Returns every known job.
+    ///
+    /// # Errors
+    /// [`JobRepositoryError`] if the backing store fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::ids::JobId;
+    /// use domain::job::{Job, JobKind};
+    /// use uuid::Uuid;
+    /// use app::ports::jobs::JobRepository;
+    /// use app::testing::InMemoryJobRepository;
+    /// use app::use_cases::job_control::ListJobs;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let repo = InMemoryJobRepository::default();
+    /// repo.save(&Job::new(JobId::from_uuid(Uuid::nil()), JobKind::ExtractBook)).await?;
+    ///
+    /// let jobs = ListJobs::new(&repo).run().await?;
+    /// assert_eq!(jobs.len(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn run(&self) -> Result<Vec<Job>, JobRepositoryError> {
+        self.repo.list().await
+    }
+}
+
+/// Errors returned by [`CancelJob::run`].
+#[derive(Debug, thiserror::Error)]
+pub enum CancelJobError {
+    /// No job has the given id.
+    #[error("no such job: {0}")]
+    NotFound(JobId),
+    /// The job isn't in a cancellable state (already finished).
+    #[error(transparent)]
+    Transition(#[from] JobError),
+    /// The repository failed to read or save the job.
+    #[error(transparent)]
+    Repository(#[from] JobRepositoryError),
+    /// The queue failed to stop the job's in-flight work.
+    #[error(transparent)]
+    Queue(#[from] JobQueueError),
+}
+
+/// Cancels a queued or running [`Job`].
+pub struct CancelJob<R, Q> {
+    repo: R,
+    queue: Q,
+}
+
+impl<R: JobRepository, Q: JobQueue> CancelJob<R, Q> {
+    /// Creates the use case over `repo` and `queue`.
+    pub const fn new(repo: R, queue: Q) -> Self {
+        Self { repo, queue }
+    }
+
+    /// Transitions the job with `id` to [`domain::job::JobState::Cancelled`]
+    /// (see [`Job::cancel`]), persists it, and asks the queue to stop any
+    /// in-flight work for it.
+    ///
+    /// # Errors
+    /// See [`CancelJobError`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::ids::JobId;
+    /// use domain::job::{Job, JobKind, JobState};
+    /// use uuid::Uuid;
+    /// use app::ports::jobs::JobRepository;
+    /// use app::testing::{InMemoryJobQueue, InMemoryJobRepository};
+    /// use app::use_cases::job_control::CancelJob;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let repo = InMemoryJobRepository::default();
+    /// let queue = InMemoryJobQueue::default();
+    /// let id = JobId::from_uuid(Uuid::nil());
+    /// repo.save(&Job::new(id, JobKind::GenerateAudiobook)).await?;
+    ///
+    /// CancelJob::new(&repo, &queue).run(id).await?;
+    ///
+    /// assert_eq!(repo.get(id).await?.unwrap().state(), &JobState::Cancelled);
+    /// assert!(queue.was_cancelled(id));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn run(&self, id: JobId) -> Result<(), CancelJobError> {
+        let mut job = self
+            .repo
+            .get(id)
+            .await?
+            .ok_or(CancelJobError::NotFound(id))?;
+        job.cancel()?;
+        self.repo.save(&job).await?;
+        self.queue.cancel(id).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use domain::{
+        ids::JobId,
+        job::{Job, JobKind},
+    };
+    use uuid::Uuid;
+
+    use super::{CancelJob, CancelJobError};
+    use crate::{
+        ports::jobs::JobRepository,
+        testing::{InMemoryJobQueue, InMemoryJobRepository},
+    };
+
+    #[tokio::test]
+    async fn cancel_job_not_found() {
+        let repo = InMemoryJobRepository::default();
+        let queue = InMemoryJobQueue::default();
+        let missing = JobId::from_uuid(Uuid::nil());
+
+        let err = CancelJob::new(&repo, &queue)
+            .run(missing)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CancelJobError::NotFound(id) if id == missing));
+    }
+
+    #[tokio::test]
+    async fn cancel_job_rejects_already_finished_job() {
+        let repo = InMemoryJobRepository::default();
+        let queue = InMemoryJobQueue::default();
+        let id = JobId::from_uuid(Uuid::nil());
+        let mut job = Job::new(id, JobKind::GenerateAudiobook);
+        job.start().unwrap();
+        job.succeed().unwrap();
+        repo.save(&job).await.unwrap();
+
+        let err = CancelJob::new(&repo, &queue).run(id).await.unwrap_err();
+        assert!(matches!(err, CancelJobError::Transition(_)));
+        assert!(!queue.was_cancelled(id));
+    }
+}

@@ -1,0 +1,28 @@
+[package]
+name = "web"
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+publish = false
+
+# A standalone Cargo workspace root, deliberately *not* a member of the
+# repo's root workspace (`../Cargo.toml` only globs `crates/*`, and
+# `scripts/check-deps.py` requires every crate under `crates/` to be named
+# `domain`/`app`/`bin`/`adapter-<name>` — this is a browser SPA, none of
+# those, with zero dependency on `domain`/`app`). See `docs/architecture.md`.
+[workspace]
+
+[dependencies]
+console_error_panic_hook = "0.1.7"
+gloo-net = { version = "0.7.0", features = ["json"] }
+gloo-timers = { version = "0.3", features = ["futures"] }
+leptos = { version = "0.8.23", features = ["csr"] }
+leptos_router = "0.8.17"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["Blob", "Document", "Element", "Event", "EventInit", "EventTarget", "File", "FileList", "FormData", "HtmlInputElement"] }
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -1,0 +1,24 @@
+[package]
+name = "adapter-tts-pockettts"
+description = "TtsEngine backed by a pocket-tts-adapter REST service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+app.workspace = true
+domain.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+serde = { version = "1", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", default-features = false, features = ["fs"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros"] }
+wiremock = "0.6"
+serde_json = "1"
+tempfile = "3"
+
+[lints]
+workspace = true

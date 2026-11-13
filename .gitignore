@@ -1,0 +1,31 @@
+# Cargo build output. Anchored to the repo root on purpose: `web/`,
+# `xtask/`, and `third_party/esaxx-rs/` are separate Cargo packages (not
+# workspace members) and each carries its own .gitignore for its own
+# target/ — and `web/` additionally ignores its Trunk `dist/`.
+/target
+
+# GLiNER ONNX model directory for adapter-speakers' NER-backed speaker
+# detection — ~600 MB, downloaded locally, passed to `bin` via its
+# optional [ner-model-dir] argument. See docs/plans/002-adapter-speakers.md.
+/models/
+
+# Runtime output from `bin`: the SQLite store (forge.db), rendered clips,
+# voice samples, finalized m4b files, and web-UI uploads. This is the
+# default [output-dir]; a run pointed elsewhere needs its own entry here.
+/forge-out/
+
+# Claude Code's per-user permission overrides. The *shared* project config
+# — .claude/settings.json plus skills/, commands/, and agents/ — is tracked
+# deliberately: CLAUDE.md documents those slash commands as part of the
+# workflow.
+.claude/settings.local.json
+
+# Python bytecode cache, created by running scripts/check-deps.py.
+__pycache__/
+*.py[cod]
+
+# Editor and OS cruft
+*.rs.bk
+.DS_Store
+Thumbs.db
+desktop.ini

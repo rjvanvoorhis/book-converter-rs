@@ -1,0 +1,20 @@
+[package]
+name = "adapter-media"
+description = "M4bWriter backed by the ffmpeg CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+app.workspace = true
+domain.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", default-features = false, features = ["process", "fs", "rt"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "process"] }
+tempfile = "3"
+uuid.workspace = true
+
+[lints]
+workspace = true

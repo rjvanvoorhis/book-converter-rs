@@ -1,0 +1,23 @@
+[package]
+name = "adapter-store"
+description = "SQLite-backed repositories, job queue, and clip-path storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+app.workspace = true
+domain.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["rt", "fs"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros"] }
+tempfile = "3"
+
+[lints]
+workspace = true

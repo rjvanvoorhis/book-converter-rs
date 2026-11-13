@@ -1,0 +1,26 @@
+[package]
+name = "adapter-http"
+description = "REST API over the app-layer use cases, via axum"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+app.workspace = true
+domain.workspace = true
+thiserror.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+async-trait.workspace = true
+axum = { version = "0.8", features = ["multipart"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "fs"] }
+tower-http = { version = "0.6", features = ["cors"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[lints]
+workspace = true

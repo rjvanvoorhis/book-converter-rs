@@ -1,0 +1,20 @@
+[package]
+name = "adapter-speakers"
+description = "SpeakerDetector: quote-attribution sieve with GLiNER (ONNX, CPU) person-mention recognition"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+app.workspace = true
+domain.workspace = true
+thiserror.workspace = true
+gline-rs = "1"
+tokio = { version = "1", default-features = false, features = ["rt"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "macros"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

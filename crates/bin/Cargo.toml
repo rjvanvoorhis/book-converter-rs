@@ -1,0 +1,30 @@
+[package]
+name = "bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+app.workspace = true
+domain.workspace = true
+anyhow = "1"
+adapter-extract = { path = "../adapter-extract" }
+adapter-http = { path = "../adapter-http" }
+adapter-media = { path = "../adapter-media" }
+adapter-speakers = { path = "../adapter-speakers" }
+adapter-store = { path = "../adapter-store" }
+adapter-tts-pockettts = { path = "../adapter-tts-pockettts" }
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net"] }
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile = "3"
+tokio = { version = "1", default-features = false, features = ["process", "fs"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+serde_json = "1"
+
+[lints]
+workspace = true

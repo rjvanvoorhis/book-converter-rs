@@ -1,0 +1,16 @@
+{
+  "folders": [
+	{
+		"path": "../../.."
+	},
+	{
+		"path": "../../../../pocket-tts-adapter"
+	},
+	{
+		"path": "../../../../book_converter"
+	}
+],
+  "settings": {
+    "rust-analyzer.check.command": "clippy"
+  }
+}

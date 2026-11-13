@@ -1,0 +1,119 @@
+use adapter_store::SqliteStore;
+use app::ports::persistence::TranscriptRepository;
+use domain::duration::Millis;
+use domain::ids::{
+    BookId, ChapterIdx, ClipRef, EngineId, SegmentId, SpeakerId, TranscriptId, VoiceId,
+};
+use domain::pronunciation::Ipa;
+use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript};
+use domain::utterances::{IpaSpan, Utterance};
+use uuid::Uuid;
+
+fn narrator_segment(id: u32, text: &str, clip_seed: u128) -> Segment {
+    Segment {
+        id: SegmentId::new(id),
+        chapter: ChapterIdx::new(0),
+        speaker: SpeakerRef::Narrator,
+        text: text.to_owned(),
+        render: Rendered {
+            voice: VoiceId::parse("en-US-Jenny").unwrap(),
+            utterance: Utterance::plain(text),
+            clip: ClipRef::from_uuid(Uuid::from_u128(clip_seed)),
+            duration: Millis::new(1000),
+        },
+    }
+}
+
+#[tokio::test]
+async fn transcript_round_trips_with_ipa_and_cast_speakers() {
+    let store = SqliteStore::open_in_memory().unwrap();
+
+    let dialogue = "Hello there.";
+    let ipa = Ipa::parse("/h\u{259}\u{02C8}lo\u{028A}/").unwrap();
+    let cast_utterance = Utterance::new(
+        dialogue.to_owned(),
+        vec![IpaSpan {
+            range: 0..5,
+            ipa: ipa.clone(),
+        }],
+    )
+    .unwrap();
+
+    let transcript_id = TranscriptId::from_uuid(Uuid::from_u128(1));
+    let gandalf = SpeakerId::from_uuid(Uuid::from_u128(2));
+    let mut transcript = Transcript::new(
+        transcript_id,
+        BookId::from_uuid(Uuid::from_u128(3)),
+        EngineId::parse("azure-tts").unwrap(),
+        vec![],
+        vec![
+            narrator_segment(0, "Intro.", 4),
+            Segment {
+                id: SegmentId::new(1),
+                chapter: ChapterIdx::new(0),
+                speaker: SpeakerRef::Character(gandalf),
+                text: dialogue.to_owned(),
+                render: Rendered {
+                    voice: VoiceId::parse("en-US-Davis").unwrap(),
+                    utterance: cast_utterance,
+                    clip: ClipRef::from_uuid(Uuid::from_u128(5)),
+                    duration: Millis::new(1500),
+                },
+            },
+        ],
+    )
+    .unwrap();
+
+    // Bump the revision before saving, so we can confirm it survives the
+    // round trip instead of silently resetting to 0.
+    transcript
+        .replace_render(SegmentId::new(0), narrator_segment(0, "Intro.", 4).render)
+        .unwrap();
+    assert_eq!(transcript.revision(), 1);
+
+    store.save(&transcript).await.unwrap();
+    let reloaded = store.get(transcript_id).await.unwrap().unwrap();
+
+    assert_eq!(reloaded, transcript);
+    assert_eq!(reloaded.revision(), 1);
+    assert_eq!(
+        reloaded.segments()[1].render.utterance.ipa_spans(),
+        &[IpaSpan { range: 0..5, ipa }],
+    );
+    assert_eq!(
+        reloaded.segments()[1].speaker,
+        SpeakerRef::Character(gandalf)
+    );
+}
+
+#[tokio::test]
+async fn find_by_book_returns_only_that_books_transcripts() {
+    let store = SqliteStore::open_in_memory().unwrap();
+
+    let book_a = BookId::from_uuid(Uuid::from_u128(100));
+    let book_b = BookId::from_uuid(Uuid::from_u128(200));
+
+    let transcript_a = Transcript::new(
+        TranscriptId::from_uuid(Uuid::from_u128(1)),
+        book_a,
+        EngineId::parse("azure-tts").unwrap(),
+        vec![],
+        vec![narrator_segment(0, "Book A.", 1)],
+    )
+    .unwrap();
+    let transcript_b = Transcript::new(
+        TranscriptId::from_uuid(Uuid::from_u128(2)),
+        book_b,
+        EngineId::parse("azure-tts").unwrap(),
+        vec![],
+        vec![narrator_segment(0, "Book B.", 2)],
+    )
+    .unwrap();
+
+    store.save(&transcript_a).await.unwrap();
+    store.save(&transcript_b).await.unwrap();
+
+    let found = store.find_by_book(book_a).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id(), transcript_a.id());
+}
