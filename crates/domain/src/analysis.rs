@@ -83,6 +83,7 @@ pub enum AnalysisError {
 /// use domain::analysis::{Analysis, AnalysisError, Finding, IssueKind, SegmentAnalysis};
 /// use domain::duration::Millis;
 /// use domain::ids::{BookId, ChapterIdx, ClipRef, DictId, EngineId, SegmentId, TranscriptId, VoiceId};
+/// use domain::markup::Marks;
 /// use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript};
 /// use domain::utterances::Utterance;
 /// use uuid::Uuid;
@@ -93,6 +94,8 @@ pub enum AnalysisError {
 ///         chapter: ChapterIdx::new(0),
 ///         speaker: SpeakerRef::Narrator,
 ///         text: "Hello, world!".to_owned(),
+///         marks: Marks::none(),
+///         spoken: None,
 ///         render: Rendered {
 ///             voice: VoiceId::parse("en-US-Jenny").unwrap(),
 ///             utterance: Utterance::plain("Hello, world!"),

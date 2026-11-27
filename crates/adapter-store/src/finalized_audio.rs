@@ -61,3 +61,21 @@ impl FinalizedAudioRepository for SqliteStore {
             .map_err(err)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{FinalizedAudioRow, rebuild};
+
+    #[test]
+    fn a_row_with_a_leftover_published_flag_still_loads_with_its_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Written by an earlier version that recorded `published`; serde
+        // ignores the unknown field. Don't add `deny_unknown_fields`.
+        let leftover = r#"{"transcript":"00000000-0000-0000-0000-000000000000","revision":3,"path":"/lib/x.m4b","published":true}"#;
+        let row = serde_json::from_str::<FinalizedAudioRow>(leftover)?;
+        let audio = rebuild(&row)?;
+        assert_eq!(audio.path(), "/lib/x.m4b");
+        assert_eq!(audio.revision(), 3);
+        Ok(())
+    }
+}

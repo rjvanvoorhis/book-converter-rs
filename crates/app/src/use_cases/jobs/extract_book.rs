@@ -5,7 +5,8 @@ use domain::{
     book::{Book, BookError, Chapter, ChapterError},
     ids::{BookId, JobId},
     job::{Job, JobError, JobKind},
-    text::canonicalize,
+    markup::{Marks, MarkupError},
+    text::{canonicalize, canonicalize_marked},
 };
 
 use crate::ports::{
@@ -100,6 +101,9 @@ pub enum RunExtractBookError {
     /// An extracted chapter failed [`Chapter::new`]'s validation.
     #[error(transparent)]
     Chapter(#[from] ChapterError),
+    /// An extracted chapter's formatting spans were invalid.
+    #[error(transparent)]
+    Markup(#[from] MarkupError),
     /// The extracted book failed [`Book::new`]'s validation.
     #[error(transparent)]
     Book(#[from] BookError),
@@ -165,7 +169,7 @@ impl<E: BookExtractor, B: BookRepository, J: JobRepository, I: IdGenerator>
     /// let extractor = FakeBookExtractor::new(ExtractedBook {
     ///     title: "Dune".to_owned(),
     ///     author: "Frank Herbert".to_owned(),
-    ///     chapters: vec![ExtractedChapter { title: Some("Chapter 1".to_owned()), body: "It began...".to_owned() }],
+    ///     chapters: vec![ExtractedChapter { title: Some("Chapter 1".to_owned()), body: "It began...".to_owned(), marks: Vec::new() }],
     /// });
     ///
     /// let book_id = RunExtractBook::new(&extractor, &books, &jobs, &ids)
@@ -216,9 +220,12 @@ impl<E: BookExtractor, B: BookRepository, J: JobRepository, I: IdGenerator>
             .into_iter()
             .map(|chapter| {
                 let title = chapter.title.as_deref().map(canonicalize);
-                Chapter::new(title.as_deref(), canonicalize(&chapter.body))
+                let marks = Marks::new(chapter.marks)?;
+                marks.fits(&chapter.body)?;
+                let (body, marks) = canonicalize_marked(&chapter.body, &marks);
+                Ok(Chapter::with_marks(title.as_deref(), body, marks)?)
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, RunExtractBookError>>()?;
 
         let id = self.ids.new_book_id();
         let book = Book::new(
@@ -238,6 +245,7 @@ mod tests {
     use domain::{
         ids::JobId,
         job::{Job, JobKind},
+        markup::{StyleSpan, TextStyle},
     };
     use uuid::Uuid;
 
@@ -307,6 +315,10 @@ mod tests {
             chapters: vec![crate::ports::extraction::ExtractedChapter {
                 title: Some("Chapter \u{2014} One".to_owned()),
                 body: "\u{201C}It\u{2019}s true\u{2026}\u{201D} she said.".to_owned(),
+                marks: vec![StyleSpan {
+                    range: 3..9,
+                    style: TextStyle::Italic,
+                }],
             }],
         });
         let books = InMemoryBookRepository::default();
@@ -325,6 +337,46 @@ mod tests {
         let book = books.get(book_id).await.unwrap().unwrap();
         assert_eq!(book.chapters()[0].title(), Some("Chapter - One"));
         assert_eq!(book.chapters()[0].body(), "\"It's true...\" she said.");
+        assert_eq!(
+            book.chapters()[0].marks().spans(),
+            [StyleSpan {
+                range: 1..5,
+                style: TextStyle::Italic
+            }]
+        );
+        assert_eq!(&book.chapters()[0].body()[1..5], "It's");
+    }
+
+    #[tokio::test]
+    async fn run_extract_book_fails_the_job_on_an_out_of_bounds_mark() {
+        let extractor = FakeBookExtractor::new(ExtractedBook {
+            title: "Title".to_owned(),
+            author: "Author".to_owned(),
+            chapters: vec![crate::ports::extraction::ExtractedChapter {
+                title: None,
+                body: "short".to_owned(),
+                marks: vec![StyleSpan {
+                    range: 0..99,
+                    style: TextStyle::Bold,
+                }],
+            }],
+        });
+        let books = InMemoryBookRepository::default();
+        let jobs = InMemoryJobRepository::default();
+        let ids = SequentialIds::default();
+        let job_id = ids.new_job_id();
+        jobs.save(&Job::new(job_id, JobKind::ExtractBook))
+            .await
+            .unwrap();
+
+        let err = RunExtractBook::new(&extractor, &books, &jobs, &ids)
+            .run(job_id, ExtractionSource::Epub("x".to_owned()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RunExtractBookError::Markup(_)));
+
+        let job = jobs.get(job_id).await.unwrap().unwrap();
+        assert!(matches!(job.state(), domain::job::JobState::Failed { .. }));
     }
 
     #[tokio::test]

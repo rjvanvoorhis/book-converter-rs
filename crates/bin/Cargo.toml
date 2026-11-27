@@ -8,6 +8,7 @@ license.workspace = true
 app.workspace = true
 domain.workspace = true
 anyhow = "1"
+adapter-audiobookshelf = { path = "../adapter-audiobookshelf" }
 adapter-extract = { path = "../adapter-extract" }
 adapter-http = { path = "../adapter-http" }
 adapter-media = { path = "../adapter-media" }
@@ -15,6 +16,7 @@ adapter-speakers = { path = "../adapter-speakers" }
 adapter-store = { path = "../adapter-store" }
 adapter-tts-pockettts = { path = "../adapter-tts-pockettts" }
 axum = "0.8"
+clap = { version = "4.5", features = ["derive", "env"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net"] }
 
@@ -25,6 +27,7 @@ tokio = { version = "1", default-features = false, features = ["process", "fs"] 
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 serde_json = "1"
+wiremock = "0.6"
 
 [lints]
 workspace = true

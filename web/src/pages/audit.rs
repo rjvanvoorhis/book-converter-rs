@@ -1,19 +1,23 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::components::A;
 use leptos_router::hooks::use_params_map;
 
+use super::audit_edit::{ChapterHeading, RegenState, RegeneratePanel, SegmentEditor};
 use crate::api::audit::{
     finalized_audio_url, get_analysis, get_finalized_audio, get_review, get_transcript,
-    set_review_status, Analysis, FinalizedAudio, Review, ReviewStatus, Segment, Transcript,
+    set_review_status, Analysis, FinalizedAudio, LibraryState, Review, ReviewStatus, Segment,
+    Transcript,
 };
 use crate::api::clip_audio_url;
 use crate::api::jobs::{await_job_with, create_job, CreateJob, JobStatus};
+use crate::api::library::{list_chapter_titles, list_series, Series};
+use crate::api::narration::list_voices;
 use crate::components::{
-    Alert, AnalysisBadge, Badge, ErrorBanner, FinalizedBadge, Glyph, Icon, IconSize, ProgressBar,
-    ReviewBadge, Tone,
+    Alert, AnalysisBadge, Badge, ErrorBanner, FinalizedBadge, Glyph, Icon, IconSize, LibraryBadge,
+    ProgressBar, ReviewBadge, Tone,
 };
 
 #[component]
@@ -28,11 +32,27 @@ pub fn Audit() -> impl IntoView {
     // (completed, total) for the finalize job's progress bar; (0, 0) while
     // the worker is still preflighting, which renders as indeterminate.
     let finalize_progress = RwSignal::new((0_u32, 0_u32));
+    // The same three for the analysis job.
+    let analysis_pending = RwSignal::new(false);
+    let analysis_status = RwSignal::new(None::<String>);
+    let analysis_progress = RwSignal::new((0_u32, 0_u32));
+    // Series that contain this transcript's book; a choice is needed only
+    // when there are two or more.
+    let book_series = RwSignal::new(Vec::<Series>::new());
+    let publish_series = RwSignal::new(String::new()); // chosen series id; "" = none yet
+    let publish_pending = RwSignal::new(false);
+    let publish_status = RwSignal::new(None::<(Tone, String)>);
     let error = RwSignal::new(None::<String>);
-    // A ready-to-play URL, not a clip id: the same sticky player serves both
-    // a segment's clip and the finalized m4b.
+    // A ready-to-play URL for a segment's clip. Whole-file playback of the
+    // finalized m4b is gone; it can only be downloaded.
     let now_playing = RwSignal::new(None::<String>);
     let flagged_only = RwSignal::new(false);
+    // Segments queued for regeneration, chapter titles by index, and the
+    // voices of the transcript's engine (for the segment editor).
+    let batch = RwSignal::new(BTreeMap::new());
+    let regen = RegenState::new();
+    let titles = RwSignal::new(BTreeMap::<u32, Option<String>>::new());
+    let voices = RwSignal::new(Vec::<String>::new());
 
     let transcript_id = move || params.get().get("id").unwrap_or_default();
 
@@ -45,7 +65,32 @@ pub fn Audit() -> impl IntoView {
             let id = id.clone();
             async move {
                 match get_transcript(&id).await {
-                    Ok(t) => transcript.set(Some(t)),
+                    Ok(t) => {
+                        let book = t.book.clone();
+                        let engine = t.engine.clone();
+                        transcript.set(Some(t));
+                        match list_chapter_titles(&book).await {
+                            Ok(list) => {
+                                titles.set(list.into_iter().map(|c| (c.index, c.title)).collect())
+                            }
+                            Err(e) => error.set(Some(e.to_string())),
+                        }
+                        // Without voices the editor only offers the current one.
+                        voices.set(
+                            list_voices(&engine)
+                                .await
+                                .map(|all| all.into_iter().map(|v| v.id).collect())
+                                .unwrap_or_default(),
+                        );
+                        match list_series().await {
+                            Ok(all) => book_series.set(
+                                all.into_iter()
+                                    .filter(|s| s.members.books().contains(&book))
+                                    .collect(),
+                            ),
+                            Err(e) => error.set(Some(e.to_string())),
+                        }
+                    }
                     Err(e) => error.set(Some(e.to_string())),
                 }
             }
@@ -82,14 +127,60 @@ pub fn Audit() -> impl IntoView {
 
     let run_analysis = move |_| {
         let id = transcript_id();
+        analysis_pending.set(true);
+        analysis_status.set(Some("Starting…".to_string()));
         spawn_local(async move {
-            if let Err(e) = create_job(&CreateJob::AnalyzeSegments { transcript: id }).await {
-                error.set(Some(e.to_string()));
+            let job = match create_job(&CreateJob::AnalyzeSegments { transcript: id }).await {
+                Ok(job) => job,
+                Err(e) => {
+                    analysis_pending.set(false);
+                    analysis_status.set(Some(format!("Failed to start: {e}")));
+                    return;
+                }
+            };
+            let outcome = await_job_with(&job.id, |status| match status {
+                JobStatus::Queued => analysis_status.set(Some("Queued…".to_string())),
+                JobStatus::Running { completed, total } => {
+                    analysis_progress.set((*completed, *total));
+                    analysis_status.set(Some("Analyzing…".to_string()));
+                }
+                _ => (),
+            })
+            .await;
+            analysis_pending.set(false);
+            analysis_progress.set((0, 0));
+            match outcome {
+                Ok(finished) => match finished.status {
+                    JobStatus::Succeeded => {
+                        analysis_status.set(None);
+                        reload();
+                    }
+                    JobStatus::Failed { reason } => {
+                        analysis_status.set(Some(format!("Failed: {reason}")));
+                    }
+                    JobStatus::Cancelled => analysis_status.set(Some("Cancelled.".to_string())),
+                    JobStatus::Queued | JobStatus::Running { .. } => {
+                        unreachable!(
+                            "await_job_with only returns once the job leaves Queued/Running"
+                        )
+                    }
+                },
+                Err(e) => analysis_status.set(Some(format!("Failed to check job status: {e}"))),
             }
         });
     };
 
     let run_finalize = move |_| {
+        // Finalizing deletes every segment's audio; there is no undo.
+        let confirmed = window()
+            .confirm_with_message(
+                "Finalize this audiobook? Each segment's audio is deleted afterwards, \
+                 so segments can no longer be played, analyzed, or regenerated.",
+            )
+            .unwrap_or(false);
+        if !confirmed {
+            return;
+        }
         let id = transcript_id();
         finalize_pending.set(true);
         finalize_status.set(Some("Starting…".to_string()));
@@ -140,6 +231,59 @@ pub fn Audit() -> impl IntoView {
         });
     };
 
+    let run_publish = move |replace: bool| {
+        let id = transcript_id();
+        let series = (book_series.with(Vec::len) >= 2).then(|| publish_series.get());
+        publish_pending.set(true);
+        publish_status.set(Some((Tone::Info, "Starting…".to_string())));
+        spawn_local(async move {
+            let job = match create_job(&CreateJob::PublishAudiobook {
+                transcript: id,
+                series,
+                replace,
+            })
+            .await
+            {
+                Ok(job) => job,
+                Err(e) => {
+                    publish_pending.set(false);
+                    publish_status.set(Some((Tone::Danger, format!("Failed to start: {e}"))));
+                    return;
+                }
+            };
+            let outcome = await_job_with(&job.id, |status| match status {
+                JobStatus::Queued => publish_status.set(Some((Tone::Info, "Queued…".to_string()))),
+                JobStatus::Running { .. } => {
+                    publish_status.set(Some((Tone::Info, "Copying to the library…".to_string())));
+                }
+                _ => (),
+            })
+            .await;
+            publish_pending.set(false);
+            match outcome {
+                Ok(finished) => match finished.status {
+                    JobStatus::Succeeded => {
+                        publish_status.set(None);
+                        reload();
+                    }
+                    JobStatus::Failed { reason } => {
+                        publish_status.set(Some((Tone::Danger, format!("Failed: {reason}"))));
+                    }
+                    JobStatus::Cancelled => {
+                        publish_status.set(Some((Tone::Info, "Cancelled.".to_string())));
+                    }
+                    JobStatus::Queued | JobStatus::Running { .. } => unreachable!(
+                        "await_job_with only returns once the job leaves Queued/Running"
+                    ),
+                },
+                Err(e) => publish_status.set(Some((
+                    Tone::Danger,
+                    format!("Failed to check job status: {e}"),
+                ))),
+            }
+        });
+    };
+
     let set_status = move |segment_id: u32, status: ReviewStatus| {
         let id = transcript_id();
         spawn_local(async move {
@@ -184,6 +328,7 @@ pub fn Audit() -> impl IntoView {
             chapters.dedup();
 
             let revision = t.revision;
+            let is_final = t.finalized;
             view! {
                 <div class="page-header">
                     <div class="page-header-text">
@@ -198,31 +343,65 @@ pub fn Audit() -> impl IntoView {
                     </div>
                 </div>
 
-                <div class="player-bar">
-                    <audio controls autoplay src=move || now_playing.get()></audio>
-                </div>
+                {(!is_final).then(|| view! {
+                    <div class="player-bar">
+                        <audio controls autoplay src=move || now_playing.get()></audio>
+                    </div>
+                })}
 
+                // Analysis scans clips, and a finalized transcript has none.
+                {(!is_final).then(|| view! {
                 <section class="panel">
                     <div class="panel-header">
                         <h2>"Analysis"</h2>
                         <div class="cluster">
                             <AnalysisBadge analysis=analysis.get() current_revision=revision />
-                            <button class="btn btn-sm" on:click=run_analysis>
-                                <Icon glyph=Glyph::Waveform size=IconSize::Sm />
+                            <button
+                                class="btn btn-sm"
+                                on:click=run_analysis
+                                disabled=move || analysis_pending.get()
+                            >
                                 {move || {
-                                    if analysis.get().is_none() {
-                                        "Run analysis"
+                                    if analysis_pending.get() {
+                                        view! {
+                                            <Icon glyph=Glyph::Spinner size=IconSize::Sm />
+                                            "Analyzing…"
+                                        }
+                                            .into_any()
+                                    } else if analysis.get().is_none() {
+                                        view! {
+                                            <Icon glyph=Glyph::Waveform size=IconSize::Sm />
+                                            "Run analysis"
+                                        }
+                                            .into_any()
                                     } else {
-                                        "Re-run analysis"
+                                        view! {
+                                            <Icon glyph=Glyph::Waveform size=IconSize::Sm />
+                                            "Re-run analysis"
+                                        }
+                                            .into_any()
                                     }
                                 }}
                             </button>
                         </div>
                     </div>
+                    <Show when=move || analysis_pending.get()>
+                        <ProgressBar
+                            completed=Signal::derive(move || analysis_progress.get().0)
+                            total=Signal::derive(move || analysis_progress.get().1)
+                            label="Analyzing segments"
+                        />
+                    </Show>
+                    {move || {
+                        analysis_status
+                            .get()
+                            .map(|s| view! { <Alert tone=Tone::Info message=s /> })
+                    }}
                     <p class="hint">
                         "Scans every rendered clip for dead air and noise artifacts, so you don't have to listen to all of them."
                     </p>
                 </section>
+                })}
 
                 <section class="panel">
                     <div class="panel-header">
@@ -232,35 +411,82 @@ pub fn Audit() -> impl IntoView {
                                 finalized=finalized.get()
                                 current_revision=revision
                             />
-                            // Transport only exists once there is a file.
                             {move || {
-                                finalized
-                                    .get()
-                                    .map(|_| {
-                                        let url = finalized_audio_url(&transcript_id());
-                                        let for_play = url.clone();
+                                finalized.get().map(|f| {
+                                    // Offered only for a current m4b and a configured library.
+                                    let offered = (f.can_publish() && f.revision == revision)
+                                        || publish_pending.get();
+                                    let needs_series = move || {
+                                        book_series.with(Vec::len) >= 2
+                                            && publish_series.with(String::is_empty)
+                                    };
+                                    let action = move |replace: bool| {
+                                        let (label, busy, glyph, title) = if replace {
+                                            (
+                                                "Replace",
+                                                "Replacing…",
+                                                Glyph::Refresh,
+                                                "Puts this version in the library and moves the other one back here.",
+                                            )
+                                        } else {
+                                            (
+                                                "Send to library",
+                                                "Sending…",
+                                                Glyph::Upload,
+                                                "Moves the m4b into your audiobook library.",
+                                            )
+                                        };
                                         view! {
-                                            <div class="btn-group">
-                                                <button
-                                                    class="btn btn-icon btn-sm"
-                                                    aria-label="Play finalized audiobook"
-                                                    on:click=move |_| {
-                                                        now_playing.set(Some(for_play.clone()))
+                                            <button
+                                                class="btn btn-sm"
+                                                title=title
+                                                on:click=move |_| run_publish(replace)
+                                                disabled=move || publish_pending.get() || needs_series()
+                                            >
+                                                {move || {
+                                                    if publish_pending.get() {
+                                                        view! {
+                                                            <Icon glyph=Glyph::Spinner size=IconSize::Sm />
+                                                            {busy}
+                                                        }
+                                                            .into_any()
+                                                    } else {
+                                                        view! {
+                                                            <Icon glyph=glyph size=IconSize::Sm />
+                                                            {label}
+                                                        }
+                                                            .into_any()
                                                     }
-                                                >
-                                                    <Icon glyph=Glyph::Play size=IconSize::Sm />
-                                                </button>
-                                                <a
-                                                    class="btn btn-icon btn-sm"
-                                                    href=url
-                                                    download=""
-                                                    aria-label="Download m4b"
-                                                >
-                                                    <Icon glyph=Glyph::Download size=IconSize::Sm />
-                                                </a>
-                                            </div>
+                                                }}
+                                            </button>
                                         }
-                                    })
+                                    };
+                                    let library = match f.library.clone() {
+                                        LibraryState::InLibrary => {
+                                            view! { <LibraryBadge library=LibraryState::InLibrary /> }
+                                                .into_any()
+                                        }
+                                        LibraryState::NotInLibrary => {
+                                            offered.then(|| action(false)).into_any()
+                                        }
+                                        other @ LibraryState::OtherTranscript { .. } => view! {
+                                            <LibraryBadge library=other />
+                                            {offered.then(|| action(true))}
+                                        }
+                                        .into_any(),
+                                    };
+                                    view! {
+                                        {library}
+                                        <a
+                                            class="btn btn-icon btn-sm"
+                                            href=finalized_audio_url(&transcript_id())
+                                            download=""
+                                            aria-label="Download m4b"
+                                        >
+                                            <Icon glyph=Glyph::Download size=IconSize::Sm />
+                                        </a>
+                                    }
+                                })
                             }}
                         </div>
                     </div>
@@ -276,15 +502,26 @@ pub fn Audit() -> impl IntoView {
                             .get()
                             .map(|s| view! { <Alert tone=Tone::Info message=s /> })
                     }}
-                    // Finalizing is only worth offering when it would change
-                    // something: no m4b yet, or one built against an older
-                    // revision. Re-muxing a current file produces an
-                    // identical one, so the button is hidden rather than
-                    // sitting there as a no-op.
-                    <Show when=move || {
-                        finalize_pending.get()
-                            || finalized.get().is_none_or(|f| f.revision != revision)
-                    }>
+                    {if is_final {
+                        view! {
+                            <p class="hint">
+                                "Each segment's audio was deleted when this was finalized, so segments can no longer be played, analyzed, or regenerated. The text stays readable."
+                            </p>
+                        }
+                            .into_any()
+                    } else {
+                        view! {
+                            <p class="hint">
+                                "Finalizing builds the m4b, then deletes each segment's audio to save space. Fix any problem segments first — afterwards this book can't be edited."
+                            </p>
+                        }
+                            .into_any()
+                    }}
+                    // A finalized transcript has no clips left to build from,
+                    // so the button only exists until then. An m4b made
+                    // before finalizing deleted clips still gets the button:
+                    // finalizing it is what releases its clips.
+                    <Show when=move || finalize_pending.get() || !is_final>
                         <button
                             class="btn btn-primary"
                             on:click=run_finalize
@@ -297,15 +534,74 @@ pub fn Audit() -> impl IntoView {
                                         "Finalizing…"
                                     }
                                         .into_any()
-                                } else if finalized.get().is_some() {
-                                    view! { "Rebuild from current revision" }.into_any()
                                 } else {
                                     view! { "Finalize audiobook" }.into_any()
                                 }
                             }}
                         </button>
                     </Show>
+                    {move || {
+                        let needed = book_series.with(Vec::len) >= 2
+                            && finalized
+                                .get()
+                                .is_some_and(|f| {
+                                    f.library != LibraryState::InLibrary && f.can_publish()
+                                        && f.revision == revision
+                                });
+                        needed
+                            .then(|| {
+                                view! {
+                                    <label>
+                                        "Series folder"
+                                        <select
+                                            prop:value=move || publish_series.get()
+                                            on:change=move |ev| {
+                                                publish_series.set(event_target_value(&ev))
+                                            }
+                                            disabled=move || publish_pending.get()
+                                        >
+                                            <option value="">"Choose a series…"</option>
+                                            {book_series
+                                                .get()
+                                                .into_iter()
+                                                .map(|s| {
+                                                    view! {
+                                                        <option value=s.id.clone()>{s.name.clone()}</option>
+                                                    }
+                                                })
+                                                .collect_view()}
+                                        </select>
+                                        <span class="field-hint">
+                                            "This book is in several series — pick the one its library folder goes under."
+                                        </span>
+                                    </label>
+                                }
+                            })
+                    }}
+                    <Show when=move || publish_pending.get()>
+                        <ProgressBar
+                            completed=Signal::derive(|| 0)
+                            total=Signal::derive(|| 0)
+                            label="Sending to library"
+                        />
+                    </Show>
+                    {move || {
+                        publish_status
+                            .get()
+                            .map(|(tone, message)| view! { <Alert tone=tone message=message /> })
+                    }}
                 </section>
+
+                {(!is_final).then(|| view! {
+                    <RegeneratePanel
+                        transcript=t.id.clone()
+                        batch=batch
+                        analysis=analysis
+                        review=review
+                        state=regen
+                        on_done=Callback::new(move |()| reload())
+                    />
+                })}
 
                 <section class="panel">
                     <label class="checkbox-row">
@@ -327,7 +623,20 @@ pub fn Audit() -> impl IntoView {
                         let review_by_segment = review_by_segment.clone();
                         view! {
                             <section class="panel">
-                                <h2>{format!("Chapter {chapter}")}</h2>
+                                <ChapterHeading
+                                    book=t.book.clone()
+                                    index=chapter
+                                    title=Signal::derive(move || {
+                                        titles.with(|m| m.get(&chapter).cloned().flatten())
+                                    })
+                                    finalized=is_final
+                                    error=error
+                                    on_renamed=Callback::new(move |(index, title)| {
+                                        titles.update(|m| {
+                                            m.insert(index, title);
+                                        });
+                                    })
+                                />
                                 <ul class="segment-list">
                                     {segs
                                         .into_iter()
@@ -341,9 +650,18 @@ pub fn Audit() -> impl IntoView {
                                             let show = move || !flagged_only.get() || has_findings;
                                             let clip = seg.render.clip.clone();
                                             let seg_id = seg.id;
+                                            let editing = RwSignal::new(false);
+                                            let spoken = seg.spoken.clone();
+                                            let editor_seg = StoredValue::new(seg.clone());
                                             view! {
                                                 <Show when=show>
-                                                    <li class="segment-row" class:is-flagged=has_findings>
+                                                    <li
+                                                        class="segment-row"
+                                                        class:is-flagged=has_findings
+                                                        class:is-pending=move || batch.with(|b| b.contains_key(&seg_id))
+                                                    >
+                                                        // A finalized segment's clip is gone.
+                                                        {(!is_final).then(|| view! {
                                                         <button
                                                             class="btn btn-icon btn-sm"
                                                             aria-label=format!("Play segment {seg_id}")
@@ -354,7 +672,30 @@ pub fn Audit() -> impl IntoView {
                                                         >
                                                             <Icon glyph=Glyph::Play size=IconSize::Sm />
                                                         </button>
-                                                        <span class="segment-text">{seg.text.clone()}</span>
+                                                        })}
+                                                        <div class="segment-main">
+                                                            <span class="segment-text">{seg.text.clone()}</span>
+                                                            {spoken.clone().map(|text| view! {
+                                                                <div class="segment-spoken">
+                                                                    <Badge
+                                                                        tone=Tone::Neutral
+                                                                        glyph=Glyph::Edit
+                                                                        label="Spoken as edited"
+                                                                    />
+                                                                    <span>{text}</span>
+                                                                </div>
+                                                            })}
+                                                            {(!is_final).then(|| view! {
+                                                                {move || editing.get().then(|| view! {
+                                                                    <SegmentEditor
+                                                                        seg=editor_seg.get_value()
+                                                                        voices=voices
+                                                                        batch=batch
+                                                                        on_close=Callback::new(move |()| editing.set(false))
+                                                                    />
+                                                                })}
+                                                            })}
+                                                        </div>
                                                         {has_findings
                                                             .then(|| {
                                                                 view! {
@@ -377,6 +718,14 @@ pub fn Audit() -> impl IntoView {
                                                         <span class="review-controls">
                                                             {status
                                                                 .map(|s| view! { <ReviewBadge status=s /> })}
+                                                            {(!is_final).then(|| view! {
+                                                            <button
+                                                                class="btn btn-ghost btn-icon btn-sm"
+                                                                aria-label=format!("Edit segment {seg_id}")
+                                                                on:click=move |_| editing.update(|e| *e = !*e)
+                                                            >
+                                                                <Icon glyph=Glyph::Edit size=IconSize::Sm />
+                                                            </button>
                                                             <button
                                                                 class="btn btn-ghost btn-icon btn-sm"
                                                                 aria-label="Mark ok"
@@ -399,6 +748,7 @@ pub fn Audit() -> impl IntoView {
                                                             >
                                                                 "Fixed"
                                                             </button>
+                                                            })}
                                                         </span>
                                                     </li>
                                                 </Show>

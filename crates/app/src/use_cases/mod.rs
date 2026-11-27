@@ -7,5 +7,6 @@ pub mod catalog;
 pub mod job_control;
 pub mod jobs;
 pub mod library;
+pub mod library_import;
 pub mod narration;
 pub mod speakers;

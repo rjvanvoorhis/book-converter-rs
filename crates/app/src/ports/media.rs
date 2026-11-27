@@ -5,8 +5,10 @@
 
 use std::future::Future;
 
+use async_trait::async_trait;
 use domain::{
     analysis::Finding,
+    duration::Millis,
     ids::{ClipRef, EngineId, TranscriptId, VoiceId},
     m4b::M4bSpec,
 };
@@ -45,6 +47,14 @@ pub trait ClipStore {
     /// [`ClipStoreError`] if the backing store fails.
     fn reserve(&self, clip: ClipRef)
     -> impl Future<Output = Result<String, ClipStoreError>> + Send;
+
+    /// Deletes `clip`'s audio, once nothing will ever read it again (its
+    /// transcript has been finalized into an m4b). Deleting a clip that
+    /// doesn't exist succeeds and does nothing.
+    ///
+    /// # Errors
+    /// [`ClipStoreError`] if the backing store fails.
+    fn delete(&self, clip: ClipRef) -> impl Future<Output = Result<(), ClipStoreError>> + Send;
 }
 
 impl<T: ClipStore + Sync> ClipStore for &T {
@@ -60,6 +70,10 @@ impl<T: ClipStore + Sync> ClipStore for &T {
         clip: ClipRef,
     ) -> impl Future<Output = Result<String, ClipStoreError>> + Send {
         (**self).reserve(clip)
+    }
+
+    fn delete(&self, clip: ClipRef) -> impl Future<Output = Result<(), ClipStoreError>> + Send {
+        (**self).delete(clip)
     }
 }
 
@@ -157,30 +171,69 @@ impl<T: AudioProcessor + Sync> AudioProcessor for &T {
 #[error("m4b writer error: {0}")]
 pub struct M4bWriterError(#[source] pub Box<dyn std::error::Error + Send + Sync>);
 
+/// One segment's rendered clip, as [`M4bWriter::write`] needs it: where the
+/// audio lives and how long it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuxClip {
+    /// The clip's handle, from [`ClipStore::get`].
+    pub handle: String,
+    /// The clip's recorded duration.
+    pub duration: Millis,
+}
+
+/// What a [`MuxProgress`] tells the writer to do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuxControl {
+    /// Keep muxing.
+    Continue,
+    /// Abandon the mux: stop any work in flight and return without a
+    /// finished file.
+    Stop,
+}
+
+/// Receives progress from an [`M4bWriter::write`] call while it runs.
+///
+/// `#[async_trait]`, like `TtsEngine`, because a writer is `dyn`-dispatched
+/// behind `adapter-http`'s handles and so cannot take a generic parameter.
+#[async_trait]
+pub trait MuxProgress: Send + Sync {
+    /// Reports that `count` of the clips passed to [`M4bWriter::write`] have
+    /// had their audio encoded so far. Cumulative and non-decreasing, but
+    /// not necessarily a prefix of the clip list: a writer may encode
+    /// several stretches of the book at once.
+    async fn clips_encoded(&self, count: usize) -> MuxControl;
+
+    /// Reports that the audio of the first `count` clips has been written
+    /// into the finished file — the second pass, after encoding, for a
+    /// writer that assembles the file as a separate step. Cumulative and
+    /// non-decreasing; reaches the full clip count just before
+    /// [`M4bWriter::write`] returns.
+    async fn clips_written(&self, count: usize) -> MuxControl;
+}
+
 /// Muxes a rendered transcript's clips into a finished m4b file.
 ///
-/// `FinalizeAudiobook` is scoped to a **full rebuild only**: every call muxes
-/// every one of `clips` from scratch per `spec`'s chapter marks, never a
-/// partial splice of just what changed (see `docs/architecture.md`'s
-/// Decisions — that needs `RegenerateSegments`/`CleanSegments` to exist
-/// first, to produce something to splice around, and the exact mechanism is
-/// still an open question).
+/// Every call produces the whole file for `clips` per `spec`'s chapter
+/// marks. A writer is free to reuse encoded audio it kept from an earlier
+/// call for stretches whose clips have not changed; that is invisible here.
 pub trait M4bWriter {
-    /// Writes `clips` (one handle per segment, in segment order — the same
-    /// order [`M4bSpec::build`] was given its transcript's segments in,
-    /// resolved via [`ClipStore::get`]) into a single m4b file for
-    /// `transcript`, with `spec`'s chapter marks embedded.
+    /// Writes `clips` (one per segment, in segment order — the same order
+    /// [`M4bSpec::build`] was given its transcript's segments in, resolved
+    /// via [`ClipStore::get`]) into a single m4b file for `transcript`, with
+    /// `spec`'s chapter marks embedded, reporting to `progress` as it goes.
     ///
     /// `spec` carries chapter boundaries only, not clip audio or ordering —
     /// `clips` supplies that half, kept separate the same way `M4bSpec`
     /// itself never references a [`ClipRef`].
     ///
-    /// Returns the opaque handle to the finished file. There's no separate
-    /// "reserve a destination" step the way [`ClipStore::reserve`] has: an
-    /// m4b's destination is a pure function of `transcript` (the same
-    /// "handle computed from an id" treatment `FileClipStore` gives a clip's
-    /// path from its [`ClipRef`]), so a concrete adapter can compute it
-    /// without needing one minted ahead of time.
+    /// Returns the opaque handle to the finished file, or `None` if
+    /// `progress` answered [`MuxControl::Stop`] and the mux was abandoned.
+    /// There's no separate "reserve a destination" step the way
+    /// [`ClipStore::reserve`] has: an m4b's destination is a pure function
+    /// of `transcript` (the same "handle computed from an id" treatment
+    /// `FileClipStore` gives a clip's path from its [`ClipRef`]), so a
+    /// concrete adapter can compute it without needing one minted ahead of
+    /// time.
     ///
     /// # Errors
     /// [`M4bWriterError`] if muxing fails — e.g. the backing tool is
@@ -190,8 +243,9 @@ pub trait M4bWriter {
         &self,
         transcript: TranscriptId,
         spec: &M4bSpec,
-        clips: &[String],
-    ) -> impl Future<Output = Result<String, M4bWriterError>> + Send;
+        clips: &[MuxClip],
+        progress: &dyn MuxProgress,
+    ) -> impl Future<Output = Result<Option<String>, M4bWriterError>> + Send;
 }
 
 impl<T: M4bWriter + Sync> M4bWriter for &T {
@@ -199,8 +253,9 @@ impl<T: M4bWriter + Sync> M4bWriter for &T {
         &self,
         transcript: TranscriptId,
         spec: &M4bSpec,
-        clips: &[String],
-    ) -> impl Future<Output = Result<String, M4bWriterError>> + Send {
-        (**self).write(transcript, spec, clips)
+        clips: &[MuxClip],
+        progress: &dyn MuxProgress,
+    ) -> impl Future<Output = Result<Option<String>, M4bWriterError>> + Send {
+        (**self).write(transcript, spec, clips, progress)
     }
 }

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{get, patch, post, ApiError, Collection, Link};
+use super::{delete, get, patch, post, ApiError, Collection, Link};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -19,11 +19,25 @@ pub struct Job {
     pub id: String,
     pub kind: String,
     pub status: JobStatus,
+    /// Milliseconds since the Unix epoch; only `GET /jobs` carries it, and
+    /// only for jobs saved after the server started recording times.
+    #[serde(default)]
+    pub created_ms: Option<u64>,
+    #[serde(default)]
+    pub finished_ms: Option<u64>,
     #[serde(rename = "_links")]
     pub links: Vec<Link>,
 }
 
 impl Job {
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        matches!(
+            self.status,
+            JobStatus::Succeeded | JobStatus::Failed { .. } | JobStatus::Cancelled
+        )
+    }
+
     #[must_use]
     pub fn is_cancellable(&self) -> bool {
         matches!(self.status, JobStatus::Queued | JobStatus::Running { .. })
@@ -35,12 +49,18 @@ impl Job {
     pub fn result_link(&self) -> Option<&Link> {
         self.links
             .iter()
-            .find(|l| !matches!(l.rel.as_str(), "self" | "cancel"))
+            .find(|l| !matches!(l.rel.as_str(), "self" | "cancel" | "delete"))
     }
 }
 
 pub async fn list_jobs() -> Result<Vec<Job>, ApiError> {
     get::<Collection<Job>>("/jobs").await.map(|c| c.data)
+}
+
+/// Deletes a finished job's record (`DELETE /jobs/{id}`); the server refuses
+/// a queued or running one.
+pub async fn delete_job(id: &str) -> Result<(), ApiError> {
+    delete(&format!("/jobs/{id}")).await
 }
 
 pub async fn get_job(id: &str) -> Result<Job, ApiError> {
@@ -101,6 +121,7 @@ pub async fn cancel_job(id: &str) -> Result<Job, ApiError> {
 pub enum ExtractionSource {
     Folder { path: String },
     Epub { path: String },
+    Ao3 { path: String },
     Url { path: String },
 }
 
@@ -140,10 +161,40 @@ pub enum CreateJob {
     FinalizeAudiobook {
         transcript: String,
     },
+    PublishAudiobook {
+        transcript: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        series: Option<String>,
+        replace: bool,
+    },
     GenerateSample {
         engine: String,
         voice: String,
     },
+    RegenerateSegments {
+        transcript: String,
+        segments: Vec<RegenerateSegment>,
+    },
+}
+
+/// What a regeneration does to one segment's spoken text. Serialized as
+/// `"keep"`, `{"set": "..."}`, or `"clear"`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpokenEdit {
+    #[default]
+    Keep,
+    Set(String),
+    Clear,
+}
+
+/// One segment of a `regenerate_segments` job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegenerateSegment {
+    pub id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    pub spoken: SpokenEdit,
 }
 
 pub async fn create_job(req: &CreateJob) -> Result<Job, ApiError> {

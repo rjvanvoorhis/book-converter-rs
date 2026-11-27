@@ -13,8 +13,12 @@ use serde::{Serialize, de::DeserializeOwned};
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS books (id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS transcripts (id TEXT PRIMARY KEY, data TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER, finished_at INTEGER
+    );
     CREATE TABLE IF NOT EXISTS finalized_audio (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS library_entries (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS library_links (id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS series (id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS speakers (id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS pronunciation_dicts (id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -30,7 +34,7 @@ const SCHEMA: &str = "
 /// writers than that, and this is a single-process application.
 #[derive(Clone)]
 pub struct SqliteStore {
-    conn: Arc<std::sync::Mutex<Connection>>,
+    pub(crate) conn: Arc<std::sync::Mutex<Connection>>,
 }
 
 /// An opaque failure from the underlying `SQLite` connection, JSON
@@ -50,6 +54,72 @@ pub enum StoreError {
     /// The blocking task this query ran on panicked.
     #[error("background task panicked: {0}")]
     Task(#[from] tokio::task::JoinError),
+    /// A stored row parsed as JSON but isn't a valid value of its type.
+    #[error("invalid stored row: {0}")]
+    Row(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// Indexes over the summary columns, created after those columns exist.
+///
+/// Each one *covers* its listing: it holds every column the listing reads,
+/// so `SQLite` answers from the index and never opens the row. That matters
+/// because a row's summary columns are stored after its multi-megabyte
+/// JSON, and reaching them through the row means walking past all of it.
+/// A query that should stay cheap must select only the indexed columns.
+///
+/// The two `DROP`s remove the first, non-covering versions of these
+/// indexes from databases that got them.
+const INDEXES: &str = "
+    DROP INDEX IF EXISTS books_by_title;
+    DROP INDEX IF EXISTS transcripts_by_book;
+    CREATE INDEX IF NOT EXISTS books_listing
+        ON books (title COLLATE NOCASE, id, title, author, source, chapters, words);
+    CREATE INDEX IF NOT EXISTS transcripts_listing
+        ON transcripts (book, id, revision, finalized);
+";
+
+/// Adds each of `columns` (`name`, SQL type) that `table` lacks.
+fn ensure_columns(
+    conn: &Connection,
+    table: &str,
+    columns: &[(&str, &str)],
+) -> Result<(), rusqlite::Error> {
+    let present: Vec<String> = conn
+        .prepare(&format!("PRAGMA table_info({table})"))?
+        .query_map([], |row| row.get(1))?
+        .collect::<Result<_, _>>()?;
+    for (name, kind) in columns {
+        if !present.iter().any(|p| p == name) {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {name} {kind}"), [])?;
+        }
+    }
+    Ok(())
+}
+
+/// Creates every table, then adds any column a table created by an older
+/// version of this crate lacks, and fills the summary columns of rows saved
+/// before those columns existed. Additive and idempotent: it never drops
+/// anything, and a row is filled once.
+///
+/// `books` and `transcripts` keep, beside each row's JSON, the few facts a
+/// listing needs (see [`crate::book`] and [`crate::transcript`]), so a
+/// listing never reads a chapter body or a segment. The fill is the one
+/// time those big rows are read in bulk: a second or so per 50 MB, on the
+/// first open after upgrading.
+fn init(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(SCHEMA)?;
+    // `jobs` gained its time columns after the table first shipped.
+    ensure_columns(
+        conn,
+        "jobs",
+        &[("created_at", "INTEGER"), ("finished_at", "INTEGER")],
+    )?;
+    ensure_columns(conn, "books", crate::book::SUMMARY_COLUMNS)?;
+    ensure_columns(conn, "transcripts", crate::transcript::SUMMARY_COLUMNS)?;
+    conn.execute_batch(INDEXES)?;
+    crate::book::backfill(conn)?;
+    crate::transcript::backfill(conn)?;
+    Ok(())
 }
 
 impl SqliteStore {
@@ -61,7 +131,7 @@ impl SqliteStore {
     /// schema can't be created.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let conn = Connection::open(path)?;
-        conn.execute_batch(SCHEMA)?;
+        init(&conn)?;
         Ok(Self {
             conn: Arc::new(std::sync::Mutex::new(conn)),
         })
@@ -74,10 +144,33 @@ impl SqliteStore {
     /// [`StoreError::Sqlite`] if the schema can't be created.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch(SCHEMA)?;
+        init(&conn)?;
         Ok(Self {
             conn: Arc::new(std::sync::Mutex::new(conn)),
         })
+    }
+
+    /// Runs `work` against the connection on a blocking task, since
+    /// `rusqlite` is synchronous. For queries the generic row helpers below
+    /// don't cover.
+    ///
+    /// # Errors
+    /// Whatever `work` returns, or [`StoreError::Task`] if the task fails.
+    ///
+    /// # Panics
+    /// If the connection mutex is poisoned (another thread holding it
+    /// panicked) — not expected in normal operation.
+    pub(crate) async fn with_conn<R, F>(&self, work: F) -> Result<R, StoreError>
+    where
+        R: Send + 'static,
+        F: FnOnce(&Connection) -> Result<R, StoreError> + Send + 'static,
+    {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().expect("sqlite connection mutex poisoned");
+            work(&conn)
+        })
+        .await?
     }
 
     /// Serializes `value` to JSON and upserts it into `table`, keyed by

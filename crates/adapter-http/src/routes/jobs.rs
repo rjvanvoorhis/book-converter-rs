@@ -1,8 +1,8 @@
 //! The `jobs` resource: `POST /jobs` creates one (dispatching on a `kind`
-//! tag in the body to whichever of the five job kinds that actually has a
-//! `Start*`/`Run*` pair built in `app` — `RegenerateSegments`/
-//! `CleanSegments` have no `kind` here, since `app::use_cases::jobs` has no
-//! implementation for them yet, nothing to call). `GET /jobs`, `GET
+//! tag in the body to whichever of the eight job kinds that has a
+//! `Start*`/`Run*` pair built in `app` — only `CleanSegments` has no `kind`
+//! here, since `app::use_cases::jobs` has no implementation for it yet,
+//! nothing to call). `GET /jobs`, `GET
 //! /jobs/{id}`, and `PATCH /jobs/{id}` (to cancel) round out the resource.
 //!
 //! `POST /jobs` calls `Start*` (which persists a `Queued` job and enqueues
@@ -25,14 +25,16 @@ use axum::{
 };
 use domain::{
     generation::{GenerateParams, Narration},
-    ids::{BookId, DictId, JobId, TranscriptId},
+    ids::{BookId, DictId, JobId, SegmentId, SeriesId, TranscriptId},
     job::{Job, JobKind, JobState},
+    publication::PublishParams,
+    regeneration::{RegenerateParams, SpokenEdit, TargetEdit},
 };
 use serde::{Deserialize, Serialize};
 
 use app::{
     ports::extraction::ExtractionSource,
-    use_cases::job_control::{CancelJob, CancelJobError},
+    use_cases::job_control::{CancelJob, CancelJobError, DeleteJob, DeleteJobError},
     use_cases::jobs::{
         analyze_segments::{RunAnalyzeSegments, StartAnalyzeSegments, StartAnalyzeSegmentsError},
         extract_book::{RunExtractBook, StartExtractBook, StartExtractBookError},
@@ -45,6 +47,13 @@ use app::{
             StartGenerateAudiobookError,
         },
         generate_sample::{RunGenerateSample, StartGenerateSample, StartGenerateSampleError},
+        publish_audiobook::{
+            PublishPreflightError, RunPublishAudiobook, StartPublishAudiobook,
+            StartPublishAudiobookError,
+        },
+        regenerate_segments::{
+            RunRegenerateSegments, StartRegenerateSegments, StartRegenerateSegmentsError,
+        },
     },
 };
 
@@ -65,6 +74,7 @@ fn job_kind_str(kind: JobKind) -> &'static str {
         JobKind::CleanSegments => "clean_segments",
         JobKind::FinalizeAudiobook => "finalize_audiobook",
         JobKind::GenerateSample => "generate_sample",
+        JobKind::PublishAudiobook => "publish_audiobook",
     }
 }
 
@@ -78,11 +88,18 @@ pub enum JobStatusDto {
     Cancelled,
 }
 
+/// A job resource. `created_ms`/`finished_ms` (milliseconds since the Unix
+/// epoch) are present only in `GET /jobs`' list, and only for jobs the store
+/// recorded times for; `GET /jobs/{id}` and `PATCH` omit them.
 #[derive(Serialize)]
 pub struct JobDto {
     pub id: String,
     pub kind: String,
     pub status: JobStatusDto,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<u64>,
     #[serde(rename = "_links")]
     pub links: Links,
 }
@@ -92,6 +109,8 @@ fn job_dto(job: &Job, result: Option<crate::state::Link>) -> JobDto {
     let mut links = vec![Link::get("self", href.clone())];
     if matches!(job.state(), JobState::Queued | JobState::Running { .. }) {
         links.push(Link::new("cancel", href, "PATCH"));
+    } else {
+        links.push(Link::new("delete", href, "DELETE"));
     }
     if let Some(result) = result {
         links.push(Link::get(result.rel, result.href));
@@ -112,6 +131,8 @@ fn job_dto(job: &Job, result: Option<crate::state::Link>) -> JobDto {
             },
             JobState::Cancelled => JobStatusDto::Cancelled,
         },
+        created_ms: None,
+        finished_ms: None,
         links: Links(links),
     }
 }
@@ -126,7 +147,12 @@ pub async fn list_jobs(
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let dtos = jobs
         .iter()
-        .map(|job| job_dto(job, state.results.get(job.id())))
+        .map(|record| {
+            let mut dto = job_dto(&record.job, state.results.get(record.job.id()));
+            dto.created_ms = record.created_ms;
+            dto.finished_ms = record.finished_ms;
+            dto
+        })
         .collect();
     Ok(Json(crate::hal::Collection::new(dtos, "/jobs")))
 }
@@ -158,6 +184,28 @@ impl From<CancelJobError> for ApiError {
             }
         }
     }
+}
+
+impl From<DeleteJobError> for ApiError {
+    fn from(e: DeleteJobError) -> Self {
+        match e {
+            DeleteJobError::NotFound(_) => Self::not_found(e.to_string()),
+            DeleteJobError::NotFinished(_) => Self::conflict(e.to_string()),
+            DeleteJobError::Repository(_) => Self::internal(e.to_string()),
+        }
+    }
+}
+
+/// `DELETE /jobs/{id}` — removes a finished job's record only; what the job
+/// produced is untouched. A queued or running job is refused with 409.
+pub async fn delete_job(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let id = parse::uuid_id(&id, JobId::from_uuid)?;
+    DeleteJob::new(state.store.clone()).run(id).await?;
+    state.results.remove(id);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -201,6 +249,7 @@ pub async fn update_job(
 pub enum ExtractionSourceRequest {
     Folder { path: String },
     Epub { path: String },
+    Ao3 { path: String },
     Url { path: String },
 }
 
@@ -209,6 +258,7 @@ impl From<ExtractionSourceRequest> for ExtractionSource {
         match source {
             ExtractionSourceRequest::Folder { path } => Self::Folder(path),
             ExtractionSourceRequest::Epub { path } => Self::Epub(path),
+            ExtractionSourceRequest::Ao3 { path } => Self::Ao3(path),
             ExtractionSourceRequest::Url { path } => Self::Url(path),
         }
     }
@@ -226,6 +276,26 @@ pub enum UncastPolicyRequest {
 pub enum NarrationRequest {
     NarratorOnly,
     Cast { uncast: UncastPolicyRequest },
+}
+
+#[derive(Deserialize)]
+pub struct RegenerateSegmentRequest {
+    pub id: u32,
+    #[serde(default)]
+    pub voice: Option<String>,
+    #[serde(default)]
+    pub spoken: SpokenEditRequest,
+}
+
+/// How a regenerated segment's spoken text changes: absent or `"keep"`,
+/// `{"set": "..."}`, or `"clear"`.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SpokenEditRequest {
+    #[default]
+    Keep,
+    Set(String),
+    Clear,
 }
 
 #[derive(Deserialize)]
@@ -255,6 +325,44 @@ pub enum CreateJobRequest {
         engine: String,
         voice: String,
     },
+    RegenerateSegments {
+        transcript: String,
+        segments: Vec<RegenerateSegmentRequest>,
+    },
+    PublishAudiobook {
+        transcript: String,
+        #[serde(default)]
+        series: Option<String>,
+        #[serde(default)]
+        replace: bool,
+    },
+}
+
+fn to_regenerate_params(
+    transcript: TranscriptId,
+    segments: Vec<RegenerateSegmentRequest>,
+) -> Result<RegenerateParams, ApiError> {
+    let mut targets = std::collections::BTreeMap::new();
+    for RegenerateSegmentRequest { id, voice, spoken } in segments {
+        let voice = voice.as_deref().map(parse::voice_id).transpose()?;
+        let spoken = match spoken {
+            SpokenEditRequest::Keep => SpokenEdit::Keep,
+            SpokenEditRequest::Set(text) => SpokenEdit::Set(text),
+            SpokenEditRequest::Clear => SpokenEdit::Clear,
+        };
+        if targets
+            .insert(SegmentId::new(id), TargetEdit { voice, spoken })
+            .is_some()
+        {
+            return Err(ApiError::bad_request(format!(
+                "segment {id} listed more than once"
+            )));
+        }
+    }
+    Ok(RegenerateParams {
+        transcript,
+        targets,
+    })
 }
 
 fn to_generate_params(
@@ -347,7 +455,67 @@ impl From<StartGenerateSampleError> for ApiError {
     }
 }
 
-async fn fetch_job_dto(state: &AppState, id: JobId) -> Result<JobDto, ApiError> {
+impl From<StartRegenerateSegmentsError> for ApiError {
+    fn from(e: StartRegenerateSegmentsError) -> Self {
+        match e {
+            StartRegenerateSegmentsError::TranscriptNotFound(_) => Self::not_found(e.to_string()),
+            StartRegenerateSegmentsError::Plan(_) => Self::bad_request(e.to_string()),
+            StartRegenerateSegmentsError::Transcripts(_)
+            | StartRegenerateSegmentsError::Jobs(_)
+            | StartRegenerateSegmentsError::Queue(_) => Self::internal(e.to_string()),
+        }
+    }
+}
+
+impl From<PublishPreflightError> for ApiError {
+    fn from(e: PublishPreflightError) -> Self {
+        match e {
+            PublishPreflightError::TranscriptNotFound(_)
+            | PublishPreflightError::BookNotFound(_) => Self::not_found(e.to_string()),
+            PublishPreflightError::Plan(_) => Self::bad_request(e.to_string()),
+            PublishPreflightError::Transcripts(_)
+            | PublishPreflightError::Books(_)
+            | PublishPreflightError::Audio(_)
+            | PublishPreflightError::Series(_)
+            | PublishPreflightError::Entries(_) => Self::internal(e.to_string()),
+        }
+    }
+}
+
+impl From<StartPublishAudiobookError> for ApiError {
+    fn from(e: StartPublishAudiobookError) -> Self {
+        match e {
+            StartPublishAudiobookError::Preflight(p) => p.into(),
+            StartPublishAudiobookError::Jobs(_) | StartPublishAudiobookError::Queue(_) => {
+                Self::internal(e.to_string())
+            }
+        }
+    }
+}
+
+/// Runs a queued `ExtractBook` job in the background, recording the book it
+/// produces as the job's result link.
+fn spawn_extract_book(state: &AppState, job_id: JobId, source: ExtractionSource) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let result = RunExtractBook::new(
+            state.extractor.clone(),
+            state.store.clone(),
+            state.store.clone(),
+            &state.ids,
+        )
+        .run(job_id, source)
+        .await;
+        match result {
+            Ok(book_id) => state
+                .results
+                .set(job_id, "book", format!("/books/{book_id}")),
+            Err(e) => eprintln!("ExtractBook job {job_id} failed: {e}"),
+        }
+    });
+}
+
+pub(crate) async fn fetch_job_dto(state: &AppState, id: JobId) -> Result<JobDto, ApiError> {
     let job = app::use_cases::job_control::GetJob::new(state.store.clone())
         .run(id)
         .await
@@ -369,24 +537,7 @@ pub async fn create_job(
             let job_id = StartExtractBook::new(state.store.clone(), &*state.queue, &state.ids)
                 .run(source.clone())
                 .await?;
-
-            let state = state.clone();
-            tokio::spawn(async move {
-                let result = RunExtractBook::new(
-                    state.extractor.clone(),
-                    state.store.clone(),
-                    state.store.clone(),
-                    &state.ids,
-                )
-                .run(job_id, source)
-                .await;
-                match result {
-                    Ok(book_id) => state
-                        .results
-                        .set(job_id, "book", format!("/books/{book_id}")),
-                    Err(e) => eprintln!("ExtractBook job {job_id} failed: {e}"),
-                }
-            });
+            spawn_extract_book(&state, job_id, source);
             job_id
         }
         CreateJobRequest::ExtractSpeakers { book } => {
@@ -487,7 +638,7 @@ pub async fn create_job(
                 let result = RunAnalyzeSegments::new(
                     state.store.clone(),
                     state.clips.clone(),
-                    &*state.processor,
+                    state.processor.clone(),
                     state.store.clone(),
                     state.store.clone(),
                 )
@@ -559,6 +710,106 @@ pub async fn create_job(
                         format!("/engines/{engine_id}/voices/{voice_id}/sample/audio"),
                     ),
                     Err(e) => eprintln!("GenerateSample job {job_id} failed: {e}"),
+                }
+            });
+            job_id
+        }
+        CreateJobRequest::RegenerateSegments {
+            transcript,
+            segments,
+        } => {
+            let transcript_id = parse::uuid_id(&transcript, TranscriptId::from_uuid)?;
+            let params = to_regenerate_params(transcript_id, segments)?;
+            let job_id = StartRegenerateSegments::new(
+                state.store.clone(),
+                state.store.clone(),
+                &*state.queue,
+                &state.ids,
+            )
+            .run(params.clone())
+            .await?;
+
+            let state = state.clone();
+            let default_concurrency = state.default_concurrency;
+            tokio::spawn(async move {
+                let result = RunRegenerateSegments::new(
+                    state.store.clone(),
+                    state.store.clone(),
+                    &*state.engines,
+                    state.clips.clone(),
+                    state.store.clone(),
+                    &state.ids,
+                    default_concurrency,
+                )
+                .run(job_id, params)
+                .await;
+                match result {
+                    Ok(Some(_)) => state.results.set(
+                        job_id,
+                        "transcript",
+                        format!("/transcripts/{transcript_id}"),
+                    ),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("RegenerateSegments job {job_id} failed: {e}"),
+                }
+            });
+            job_id
+        }
+        CreateJobRequest::PublishAudiobook {
+            transcript,
+            series,
+            replace,
+        } => {
+            let transcript_id = parse::uuid_id(&transcript, TranscriptId::from_uuid)?;
+            let series_id = series
+                .as_deref()
+                .map(|raw| parse::uuid_id(raw, SeriesId::from_uuid))
+                .transpose()?;
+            let Some(publisher) = state.publisher.clone() else {
+                return Err(ApiError::conflict(
+                    "no audiobook library is configured; start bin with --library-dir, \
+                     --abs-url, --abs-library-id and --abs-token",
+                ));
+            };
+            let params = PublishParams {
+                transcript: transcript_id,
+                series: series_id,
+                replace,
+            };
+            let job_id = StartPublishAudiobook::new(
+                state.store.clone(),
+                state.store.clone(),
+                state.store.clone(),
+                state.store.clone(),
+                state.store.clone(),
+                state.store.clone(),
+                &*state.queue,
+                &state.ids,
+            )
+            .run(params.clone())
+            .await?;
+
+            let state = state.clone();
+            tokio::spawn(async move {
+                let result = RunPublishAudiobook::new(
+                    state.store.clone(),
+                    state.store.clone(),
+                    state.store.clone(),
+                    state.store.clone(),
+                    state.store.clone(),
+                    publisher,
+                    state.store.clone(),
+                )
+                .run(job_id, params)
+                .await;
+                match result {
+                    Ok(Some(_)) => state.results.set(
+                        job_id,
+                        "audio",
+                        format!("/transcripts/{transcript_id}/audio"),
+                    ),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("PublishAudiobook job {job_id} failed: {e}"),
                 }
             });
             job_id

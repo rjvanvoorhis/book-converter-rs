@@ -1,7 +1,9 @@
 use adapter_store::InMemoryJobQueue;
 use app::ports::jobs::JobQueue;
 use domain::generation::{GenerateParams, Narration};
-use domain::ids::{BookId, EngineId, JobId, VoiceId};
+use domain::ids::{BookId, EngineId, JobId, SegmentId, TranscriptId, VoiceId};
+use domain::regeneration::{RegenerateParams, TargetEdit};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -21,6 +23,15 @@ async fn job_queue_tracks_enqueued_params_and_cancellation() {
         .await
         .unwrap();
     assert!(!queue.was_cancelled(job_id));
+
+    let regenerate = RegenerateParams {
+        transcript: TranscriptId::from_uuid(Uuid::from_u128(3)),
+        targets: BTreeMap::from([(SegmentId::new(0), TargetEdit::default())]),
+    };
+    queue
+        .enqueue_regenerate_segments(job_id, regenerate)
+        .await
+        .unwrap();
 
     queue.cancel(job_id).await.unwrap();
     assert!(queue.was_cancelled(job_id));

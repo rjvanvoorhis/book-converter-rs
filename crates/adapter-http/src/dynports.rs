@@ -1,9 +1,9 @@
-//! Type-erased shadow traits for the five ports actually backed by a real
+//! Type-erased shadow traits for the six ports actually backed by a real
 //! `adapter-*` crate (`adapter-store`'s `SqliteStore`/`FileClipStore`
-//! — the former now implementing all eleven repository ports in
+//! — the former now implementing all twelve repository ports in
 //! `app::ports::persistence` — `adapter-media`'s `FfmpegM4bWriter`,
 //! `adapter-extract`'s `FileBookExtractor`, `adapter-speakers`'s
-//! `QuoteSpeakerDetector`), so
+//! `QuoteSpeakerDetector`, `adapter-audiobookshelf`'s `AudiobookshelfLibrary`), so
 //! [`crate::state::AppState`] can hold one
 //! concrete field type per port without `adapter-http` importing any of
 //! those crates directly — "adapters never depend on each other" per
@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use domain::{
-    analysis::Analysis,
+    analysis::{Analysis, Finding},
     attribution::Attribution,
     book::Book,
     casting::Casting,
@@ -43,6 +43,7 @@ use domain::{
     job::Job,
     m4b::M4bSpec,
     pronunciation::PronunciationDict,
+    publication::{LibraryEntry, LibraryLink, Placement},
     review::Review,
     series::Series,
     speaker::Speaker,
@@ -54,29 +55,38 @@ use app::ports::{
         BookExtractor, BookExtractorError, DetectedAttribution, ExtractedBook, ExtractionSource,
         SpeakerDetector, SpeakerDetectorError,
     },
-    jobs::{JobRepository, JobRepositoryError},
+    jobs::{JobRecord, JobRepository, JobRepositoryError},
+    library::{
+        LibraryCatalog, LibraryCatalogError, LibraryEbook, LibraryPublisher, LibraryPublisherError,
+    },
     media::{
-        ClipStore, ClipStoreError, M4bWriter, M4bWriterError, VoiceSampleStore,
-        VoiceSampleStoreError,
+        AudioProcessor, AudioProcessorError, ClipStore, ClipStoreError, M4bWriter, M4bWriterError,
+        MuxClip, MuxProgress, VoiceSampleStore, VoiceSampleStoreError,
     },
     persistence::{
         AnalysisRepository, AnalysisRepositoryError, AttributionRepository,
-        AttributionRepositoryError, BookRepository, BookRepositoryError, CastingRepository,
-        CastingRepositoryError, FinalizedAudioRepository, FinalizedAudioRepositoryError,
-        PronunciationDictRepository, PronunciationDictRepositoryError, ReviewRepository,
-        ReviewRepositoryError, SeriesRepository, SeriesRepositoryError, SpeakerRepository,
-        SpeakerRepositoryError, TranscriptRepository, TranscriptRepositoryError,
+        AttributionRepositoryError, BookOverview, BookOverviews, BookOverviewsError,
+        BookRepository, BookRepositoryError, CastingRepository, CastingRepositoryError,
+        FinalizedAudioRepository, FinalizedAudioRepositoryError, LibraryEntryRepository,
+        LibraryEntryRepositoryError, Page, PageRequest, PronunciationDictRepository,
+        PronunciationDictRepositoryError, ReviewRepository, ReviewRepositoryError,
+        SeriesRepository, SeriesRepositoryError, SpeakerRepository, SpeakerRepositoryError,
+        TranscriptRepository, TranscriptRepositoryError, TranscriptSummary,
     },
 };
 
-/// Shadow for all eleven repository ports in `app::ports::persistence`
-/// combined — in practice all eleven are always implemented by the one
-/// `SqliteStore`, so one shadow trait covers it rather than eleven.
+/// Shadow for all twelve repository ports in `app::ports::persistence`
+/// combined — in practice all twelve are always implemented by the one
+/// `SqliteStore`, so one shadow trait covers it rather than twelve.
 #[async_trait]
 pub trait DynStore: Send + Sync {
     async fn save_book(&self, book: &Book) -> Result<(), BookRepositoryError>;
     async fn get_book(&self, id: BookId) -> Result<Option<Book>, BookRepositoryError>;
     async fn list_books(&self) -> Result<Vec<Book>, BookRepositoryError>;
+    async fn list_book_overviews(
+        &self,
+        page: PageRequest,
+    ) -> Result<Page<BookOverview>, BookOverviewsError>;
 
     async fn save_transcript(
         &self,
@@ -90,11 +100,15 @@ pub trait DynStore: Send + Sync {
         &self,
         book: BookId,
     ) -> Result<Vec<Transcript>, TranscriptRepositoryError>;
+    async fn list_transcript_summaries(
+        &self,
+    ) -> Result<Vec<TranscriptSummary>, TranscriptRepositoryError>;
     async fn delete_transcript(&self, id: TranscriptId) -> Result<(), TranscriptRepositoryError>;
 
     async fn save_job(&self, job: &Job) -> Result<(), JobRepositoryError>;
     async fn get_job(&self, id: JobId) -> Result<Option<Job>, JobRepositoryError>;
-    async fn list_jobs(&self) -> Result<Vec<Job>, JobRepositoryError>;
+    async fn list_jobs(&self) -> Result<Vec<JobRecord>, JobRepositoryError>;
+    async fn delete_job(&self, id: JobId) -> Result<(), JobRepositoryError>;
 
     async fn save_finalized_audio(
         &self,
@@ -166,6 +180,25 @@ pub trait DynStore: Send + Sync {
         transcript: TranscriptId,
     ) -> Result<Option<Review>, ReviewRepositoryError>;
     async fn delete_review(&self, transcript: TranscriptId) -> Result<(), ReviewRepositoryError>;
+
+    async fn save_library_entry(
+        &self,
+        entry: &LibraryEntry,
+    ) -> Result<(), LibraryEntryRepositoryError>;
+    async fn get_library_entry(
+        &self,
+        book: BookId,
+    ) -> Result<Option<LibraryEntry>, LibraryEntryRepositoryError>;
+    async fn delete_library_entry(&self, book: BookId) -> Result<(), LibraryEntryRepositoryError>;
+    async fn save_library_link(
+        &self,
+        link: &LibraryLink,
+    ) -> Result<(), LibraryEntryRepositoryError>;
+    async fn get_library_link(
+        &self,
+        book: BookId,
+    ) -> Result<Option<LibraryLink>, LibraryEntryRepositoryError>;
+    async fn list_library_links(&self) -> Result<Vec<LibraryLink>, LibraryEntryRepositoryError>;
 }
 
 #[async_trait]
@@ -182,6 +215,8 @@ where
         + AttributionRepository
         + AnalysisRepository
         + ReviewRepository
+        + LibraryEntryRepository
+        + BookOverviews
         + Send
         + Sync,
 {
@@ -195,6 +230,13 @@ where
 
     async fn list_books(&self) -> Result<Vec<Book>, BookRepositoryError> {
         BookRepository::list(self).await
+    }
+
+    async fn list_book_overviews(
+        &self,
+        page: PageRequest,
+    ) -> Result<Page<BookOverview>, BookOverviewsError> {
+        BookOverviews::list(self, page).await
     }
 
     async fn save_transcript(
@@ -218,6 +260,12 @@ where
         TranscriptRepository::find_by_book(self, book).await
     }
 
+    async fn list_transcript_summaries(
+        &self,
+    ) -> Result<Vec<TranscriptSummary>, TranscriptRepositoryError> {
+        TranscriptRepository::list_summaries(self).await
+    }
+
     async fn delete_transcript(&self, id: TranscriptId) -> Result<(), TranscriptRepositoryError> {
         TranscriptRepository::delete(self, id).await
     }
@@ -230,8 +278,12 @@ where
         JobRepository::get(self, id).await
     }
 
-    async fn list_jobs(&self) -> Result<Vec<Job>, JobRepositoryError> {
+    async fn list_jobs(&self) -> Result<Vec<JobRecord>, JobRepositoryError> {
         JobRepository::list(self).await
+    }
+
+    async fn delete_job(&self, id: JobId) -> Result<(), JobRepositoryError> {
+        JobRepository::delete(self, id).await
     }
 
     async fn save_finalized_audio(
@@ -374,6 +426,42 @@ where
     async fn delete_review(&self, transcript: TranscriptId) -> Result<(), ReviewRepositoryError> {
         ReviewRepository::delete(self, transcript).await
     }
+
+    async fn save_library_entry(
+        &self,
+        entry: &LibraryEntry,
+    ) -> Result<(), LibraryEntryRepositoryError> {
+        LibraryEntryRepository::save(self, entry).await
+    }
+
+    async fn get_library_entry(
+        &self,
+        book: BookId,
+    ) -> Result<Option<LibraryEntry>, LibraryEntryRepositoryError> {
+        LibraryEntryRepository::get(self, book).await
+    }
+
+    async fn delete_library_entry(&self, book: BookId) -> Result<(), LibraryEntryRepositoryError> {
+        LibraryEntryRepository::delete(self, book).await
+    }
+
+    async fn save_library_link(
+        &self,
+        link: &LibraryLink,
+    ) -> Result<(), LibraryEntryRepositoryError> {
+        LibraryEntryRepository::save_link(self, link).await
+    }
+
+    async fn get_library_link(
+        &self,
+        book: BookId,
+    ) -> Result<Option<LibraryLink>, LibraryEntryRepositoryError> {
+        LibraryEntryRepository::get_link(self, book).await
+    }
+
+    async fn list_library_links(&self) -> Result<Vec<LibraryLink>, LibraryEntryRepositoryError> {
+        LibraryEntryRepository::list_links(self).await
+    }
 }
 
 /// Owns an `Arc<dyn DynStore>` — a local newtype so the real port traits
@@ -381,6 +469,12 @@ where
 /// `Arc<dyn DynStore>` can't be used directly).
 #[derive(Clone)]
 pub struct StoreHandle(pub Arc<dyn DynStore>);
+
+impl BookOverviews for StoreHandle {
+    async fn list(&self, page: PageRequest) -> Result<Page<BookOverview>, BookOverviewsError> {
+        self.0.list_book_overviews(page).await
+    }
+}
 
 impl BookRepository for StoreHandle {
     async fn save(&self, book: &Book) -> Result<(), BookRepositoryError> {
@@ -412,6 +506,10 @@ impl TranscriptRepository for StoreHandle {
         self.0.find_transcripts_by_book(book).await
     }
 
+    async fn list_summaries(&self) -> Result<Vec<TranscriptSummary>, TranscriptRepositoryError> {
+        self.0.list_transcript_summaries().await
+    }
+
     async fn delete(&self, id: TranscriptId) -> Result<(), TranscriptRepositoryError> {
         self.0.delete_transcript(id).await
     }
@@ -426,8 +524,12 @@ impl JobRepository for StoreHandle {
         self.0.get_job(id).await
     }
 
-    async fn list(&self) -> Result<Vec<Job>, JobRepositoryError> {
+    async fn list(&self) -> Result<Vec<JobRecord>, JobRepositoryError> {
         self.0.list_jobs().await
+    }
+
+    async fn delete(&self, id: JobId) -> Result<(), JobRepositoryError> {
+        self.0.delete_job(id).await
     }
 }
 
@@ -560,11 +662,41 @@ impl ReviewRepository for StoreHandle {
     }
 }
 
+impl LibraryEntryRepository for StoreHandle {
+    async fn save(&self, entry: &LibraryEntry) -> Result<(), LibraryEntryRepositoryError> {
+        self.0.save_library_entry(entry).await
+    }
+
+    async fn get(&self, book: BookId) -> Result<Option<LibraryEntry>, LibraryEntryRepositoryError> {
+        self.0.get_library_entry(book).await
+    }
+
+    async fn delete(&self, book: BookId) -> Result<(), LibraryEntryRepositoryError> {
+        self.0.delete_library_entry(book).await
+    }
+
+    async fn save_link(&self, link: &LibraryLink) -> Result<(), LibraryEntryRepositoryError> {
+        self.0.save_library_link(link).await
+    }
+
+    async fn get_link(
+        &self,
+        book: BookId,
+    ) -> Result<Option<LibraryLink>, LibraryEntryRepositoryError> {
+        self.0.get_library_link(book).await
+    }
+
+    async fn list_links(&self) -> Result<Vec<LibraryLink>, LibraryEntryRepositoryError> {
+        self.0.list_library_links().await
+    }
+}
+
 /// Shadow for `ClipStore`.
 #[async_trait]
 pub trait DynClipStore: Send + Sync {
     async fn get_clip(&self, clip: ClipRef) -> Result<Option<String>, ClipStoreError>;
     async fn reserve_clip(&self, clip: ClipRef) -> Result<String, ClipStoreError>;
+    async fn delete_clip(&self, clip: ClipRef) -> Result<(), ClipStoreError>;
 }
 
 #[async_trait]
@@ -575,6 +707,10 @@ impl<T: ClipStore + Send + Sync> DynClipStore for T {
 
     async fn reserve_clip(&self, clip: ClipRef) -> Result<String, ClipStoreError> {
         ClipStore::reserve(self, clip).await
+    }
+
+    async fn delete_clip(&self, clip: ClipRef) -> Result<(), ClipStoreError> {
+        ClipStore::delete(self, clip).await
     }
 }
 
@@ -591,6 +727,10 @@ impl ClipStore for ClipStoreHandle {
     async fn reserve(&self, clip: ClipRef) -> Result<String, ClipStoreError> {
         self.0.reserve_clip(clip).await
     }
+
+    async fn delete(&self, clip: ClipRef) -> Result<(), ClipStoreError> {
+        self.0.delete_clip(clip).await
+    }
 }
 
 /// Shadow for `M4bWriter`.
@@ -600,8 +740,9 @@ pub trait DynM4bWriter: Send + Sync {
         &self,
         transcript: TranscriptId,
         spec: &M4bSpec,
-        clips: &[String],
-    ) -> Result<String, M4bWriterError>;
+        clips: &[MuxClip],
+        progress: &dyn MuxProgress,
+    ) -> Result<Option<String>, M4bWriterError>;
 }
 
 #[async_trait]
@@ -610,9 +751,10 @@ impl<T: M4bWriter + Send + Sync> DynM4bWriter for T {
         &self,
         transcript: TranscriptId,
         spec: &M4bSpec,
-        clips: &[String],
-    ) -> Result<String, M4bWriterError> {
-        M4bWriter::write(self, transcript, spec, clips).await
+        clips: &[MuxClip],
+        progress: &dyn MuxProgress,
+    ) -> Result<Option<String>, M4bWriterError> {
+        M4bWriter::write(self, transcript, spec, clips, progress).await
     }
 }
 
@@ -626,9 +768,163 @@ impl M4bWriter for M4bWriterHandle {
         &self,
         transcript: TranscriptId,
         spec: &M4bSpec,
-        clips: &[String],
-    ) -> Result<String, M4bWriterError> {
-        self.0.write_m4b(transcript, spec, clips).await
+        clips: &[MuxClip],
+        progress: &dyn MuxProgress,
+    ) -> Result<Option<String>, M4bWriterError> {
+        self.0.write_m4b(transcript, spec, clips, progress).await
+    }
+}
+
+/// Shadow for `AudioProcessor`.
+#[async_trait]
+pub trait DynAudioProcessor: Send + Sync {
+    async fn probe_clip(&self, clip: &str) -> Result<Vec<Finding>, AudioProcessorError>;
+}
+
+#[async_trait]
+impl<T: AudioProcessor + Send + Sync> DynAudioProcessor for T {
+    async fn probe_clip(&self, clip: &str) -> Result<Vec<Finding>, AudioProcessorError> {
+        AudioProcessor::probe(self, clip).await
+    }
+}
+
+/// Owns an `Arc<dyn DynAudioProcessor>` — see [`StoreHandle`] for why this
+/// needs to be a local newtype.
+#[derive(Clone)]
+pub struct AudioProcessorHandle(pub Arc<dyn DynAudioProcessor>);
+
+impl AudioProcessor for AudioProcessorHandle {
+    async fn probe(&self, clip: &str) -> Result<Vec<Finding>, AudioProcessorError> {
+        self.0.probe_clip(clip).await
+    }
+}
+
+/// Shadow for `LibraryPublisher`.
+#[async_trait]
+pub trait DynLibraryPublisher: Send + Sync {
+    async fn upload_to_library(
+        &self,
+        audio: &str,
+        placement: &Placement,
+    ) -> Result<String, LibraryPublisherError>;
+    async fn download_from_library(&self, published: &str)
+    -> Result<String, LibraryPublisherError>;
+    async fn retrieve_from_library(
+        &self,
+        published: &str,
+        destination: &str,
+    ) -> Result<(), LibraryPublisherError>;
+    async fn remove_from_library(&self, published: &str) -> Result<(), LibraryPublisherError>;
+    async fn discard_audio(&self, audio: &str) -> Result<(), LibraryPublisherError>;
+}
+
+#[async_trait]
+impl<T: LibraryPublisher + Send + Sync> DynLibraryPublisher for T {
+    async fn upload_to_library(
+        &self,
+        audio: &str,
+        placement: &Placement,
+    ) -> Result<String, LibraryPublisherError> {
+        LibraryPublisher::upload(self, audio, placement).await
+    }
+
+    async fn download_from_library(
+        &self,
+        published: &str,
+    ) -> Result<String, LibraryPublisherError> {
+        LibraryPublisher::download(self, published).await
+    }
+
+    async fn retrieve_from_library(
+        &self,
+        published: &str,
+        destination: &str,
+    ) -> Result<(), LibraryPublisherError> {
+        LibraryPublisher::retrieve(self, published, destination).await
+    }
+
+    async fn remove_from_library(&self, published: &str) -> Result<(), LibraryPublisherError> {
+        LibraryPublisher::remove(self, published).await
+    }
+
+    async fn discard_audio(&self, audio: &str) -> Result<(), LibraryPublisherError> {
+        LibraryPublisher::discard(self, audio).await
+    }
+}
+
+/// Owns an `Arc<dyn DynLibraryPublisher>` — see [`StoreHandle`] for why this
+/// needs to be a local newtype.
+#[derive(Clone)]
+pub struct LibraryPublisherHandle(pub Arc<dyn DynLibraryPublisher>);
+
+impl LibraryPublisher for LibraryPublisherHandle {
+    async fn upload(
+        &self,
+        audio: &str,
+        placement: &Placement,
+    ) -> Result<String, LibraryPublisherError> {
+        self.0.upload_to_library(audio, placement).await
+    }
+
+    async fn download(&self, published: &str) -> Result<String, LibraryPublisherError> {
+        self.0.download_from_library(published).await
+    }
+
+    async fn retrieve(
+        &self,
+        published: &str,
+        destination: &str,
+    ) -> Result<(), LibraryPublisherError> {
+        self.0.retrieve_from_library(published, destination).await
+    }
+
+    async fn remove(&self, published: &str) -> Result<(), LibraryPublisherError> {
+        self.0.remove_from_library(published).await
+    }
+
+    async fn discard(&self, audio: &str) -> Result<(), LibraryPublisherError> {
+        self.0.discard_audio(audio).await
+    }
+}
+
+/// Shadow for `LibraryCatalog`.
+#[async_trait]
+pub trait DynLibraryCatalog: Send + Sync {
+    async fn list_ebooks_without_audio(&self) -> Result<Vec<LibraryEbook>, LibraryCatalogError>;
+    async fn fetch_library_ebook(
+        &self,
+        item: &str,
+        destination: &str,
+    ) -> Result<(), LibraryCatalogError>;
+}
+
+#[async_trait]
+impl<T: LibraryCatalog + Send + Sync> DynLibraryCatalog for T {
+    async fn list_ebooks_without_audio(&self) -> Result<Vec<LibraryEbook>, LibraryCatalogError> {
+        LibraryCatalog::ebooks_without_audio(self).await
+    }
+
+    async fn fetch_library_ebook(
+        &self,
+        item: &str,
+        destination: &str,
+    ) -> Result<(), LibraryCatalogError> {
+        LibraryCatalog::fetch_ebook(self, item, destination).await
+    }
+}
+
+/// Owns an `Arc<dyn DynLibraryCatalog>` — see [`StoreHandle`] for why this
+/// needs to be a local newtype.
+#[derive(Clone)]
+pub struct LibraryCatalogHandle(pub Arc<dyn DynLibraryCatalog>);
+
+impl LibraryCatalog for LibraryCatalogHandle {
+    async fn ebooks_without_audio(&self) -> Result<Vec<LibraryEbook>, LibraryCatalogError> {
+        self.0.list_ebooks_without_audio().await
+    }
+
+    async fn fetch_ebook(&self, item: &str, destination: &str) -> Result<(), LibraryCatalogError> {
+        self.0.fetch_library_ebook(item, destination).await
     }
 }
 

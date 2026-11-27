@@ -6,6 +6,7 @@ use crate::{
     ids::{
         BookId, ChapterIdx, ClipRef, DictId, EngineId, SegmentId, SpeakerId, TranscriptId, VoiceId,
     },
+    markup::{Marks, MarkupError},
     utterances::Utterance,
 };
 
@@ -43,11 +44,58 @@ pub struct Segment {
     pub speaker: SpeakerRef,
     /// The segment's source text, before pronunciation overrides.
     pub text: String,
+    /// Formatting spans, as byte ranges into `text`. Never sent to a TTS
+    /// engine.
+    pub marks: Marks,
+    /// What the engine is asked to say instead of `text`, when someone edited
+    /// it (a respelled name, a tidied scream). `None`: `text` is spoken.
+    /// Pronunciation dicts apply on top of either. Never empty or blank.
+    pub spoken: Option<String>,
     /// The rendered audio for this segment.
     pub render: Rendered,
 }
 
-/// Errors returned by [`Transcript::new`] and [`Transcript::segment`].
+impl Segment {
+    /// The text to send through pronunciation and on to the engine:
+    /// [`Segment::spoken`] if set, otherwise [`Segment::text`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::duration::Millis;
+    /// use domain::ids::{ChapterIdx, ClipRef, SegmentId, VoiceId};
+    /// use domain::markup::Marks;
+    /// use domain::transcript::{Rendered, Segment, SpeakerRef};
+    /// use domain::utterances::Utterance;
+    /// use uuid::Uuid;
+    ///
+    /// let mut segment = Segment {
+    ///     id: SegmentId::new(0),
+    ///     chapter: ChapterIdx::new(0),
+    ///     speaker: SpeakerRef::Narrator,
+    ///     text: "Tarrlok spoke.".to_owned(),
+    ///     marks: Marks::none(),
+    ///     spoken: None,
+    ///     render: Rendered {
+    ///         voice: VoiceId::parse("en-US-Jenny")?,
+    ///         utterance: Utterance::plain("Tarrlok spoke."),
+    ///         clip: ClipRef::from_uuid(Uuid::nil()),
+    ///         duration: Millis::new(1000),
+    ///     },
+    /// };
+    /// assert_eq!(segment.spoken_text(), "Tarrlok spoke.");
+    ///
+    /// segment.spoken = Some("TAR-lock spoke.".to_owned());
+    /// assert_eq!(segment.spoken_text(), "TAR-lock spoke.");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn spoken_text(&self) -> &str {
+        self.spoken.as_deref().unwrap_or(&self.text)
+    }
+}
+
+/// Errors returned by [`Transcript::new`] and [`Transcript::replace_render`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TranscriptError {
     /// `segments` was empty; a transcript needs at least one segment.
@@ -65,6 +113,20 @@ pub enum TranscriptError {
     /// No segment has the given id.
     #[error("no such segment: {0}")]
     UnknownSegment(SegmentId),
+    /// The transcript has been finalized, so its audio can no longer change.
+    #[error("the transcript has been finalized and can no longer be edited")]
+    Finalized,
+    /// A segment's spoken-text override is empty or blank.
+    #[error("segment {0}: spoken text must not be empty")]
+    EmptySpoken(SegmentId),
+    /// A segment's formatting spans don't fit its text.
+    #[error("segment {segment}: {source}")]
+    Markup {
+        /// The offending segment.
+        segment: SegmentId,
+        /// What was wrong with its spans.
+        source: MarkupError,
+    },
 }
 
 /// A [`Segment`] together with its start time within the transcript's
@@ -100,6 +162,7 @@ impl TimelineEntry<'_> {
 /// use domain::ids::{
 ///     BookId, ChapterIdx, ClipRef, DictId, EngineId, SegmentId, TranscriptId, VoiceId,
 /// };
+/// use domain::markup::{Marks, StyleSpan, TextStyle};
 /// use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript, TranscriptError};
 /// use domain::utterances::Utterance;
 /// use uuid::Uuid;
@@ -110,6 +173,8 @@ impl TimelineEntry<'_> {
 ///         chapter: ChapterIdx::new(chapter),
 ///         speaker: SpeakerRef::Narrator,
 ///         text: "Hello, world!".to_owned(),
+///         marks: Marks::none(),
+///         spoken: None,
 ///         render: Rendered {
 ///             voice: VoiceId::parse("en-US-Jenny").unwrap(),
 ///             utterance: Utterance::plain("Hello, world!"),
@@ -146,6 +211,31 @@ impl TimelineEntry<'_> {
 ///     out_of_order,
 ///     Err(TranscriptError::IdMismatch { index: 0, .. })
 /// ));
+///
+/// // Formatting spans must fit the segment's text.
+/// let mut styled = segment(0, 0, 1000);
+/// styled.marks = Marks::new(vec![StyleSpan { range: 0..5, style: TextStyle::Italic }]).unwrap();
+/// assert!(Transcript::new(
+///     TranscriptId::from_uuid(Uuid::nil()),
+///     BookId::from_uuid(Uuid::nil()),
+///     EngineId::parse("azure-tts").unwrap(),
+///     vec![],
+///     vec![styled],
+/// )
+/// .is_ok());
+///
+/// let mut overlong = segment(0, 0, 1000);
+/// overlong.marks = Marks::new(vec![StyleSpan { range: 0..99, style: TextStyle::Bold }]).unwrap();
+/// assert!(matches!(
+///     Transcript::new(
+///         TranscriptId::from_uuid(Uuid::nil()),
+///         BookId::from_uuid(Uuid::nil()),
+///         EngineId::parse("azure-tts").unwrap(),
+///         vec![],
+///         vec![overlong],
+///     ),
+///     Err(TranscriptError::Markup { .. })
+/// ));
 /// # Ok::<(), TranscriptError>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +246,7 @@ pub struct Transcript {
     dicts: Vec<DictId>,
     segments: Vec<Segment>,
     revision: u64,
+    finalized: bool,
 }
 
 impl Transcript {
@@ -169,6 +260,10 @@ impl Transcript {
     ///   than the previous segment's.
     /// - [`TranscriptError::ZeroDuration`] if a segment's rendered duration
     ///   is zero.
+    /// - [`TranscriptError::Markup`] if a segment's formatting spans don't
+    ///   fit its text.
+    /// - [`TranscriptError::EmptySpoken`] if a segment's spoken override is
+    ///   blank.
     pub fn new(
         id: TranscriptId,
         book: BookId,
@@ -196,6 +291,21 @@ impl Transcript {
             if segment.render.duration.is_zero() {
                 return Err(TranscriptError::ZeroDuration(segment.id));
             }
+
+            segment
+                .marks
+                .fits(&segment.text)
+                .map_err(|source| TranscriptError::Markup {
+                    segment: segment.id,
+                    source,
+                })?;
+            if segment
+                .spoken
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty())
+            {
+                return Err(TranscriptError::EmptySpoken(segment.id));
+            }
             prev_chapter = segment.chapter;
         }
 
@@ -206,6 +316,7 @@ impl Transcript {
             dicts,
             segments,
             revision: 0,
+            finalized: false,
         })
     }
 
@@ -227,6 +338,7 @@ impl Transcript {
     /// ```
     /// use domain::duration::Millis;
     /// use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
+    /// use domain::markup::Marks;
     /// use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript};
     /// use domain::utterances::Utterance;
     /// use uuid::Uuid;
@@ -236,6 +348,8 @@ impl Transcript {
     ///     chapter: ChapterIdx::new(0),
     ///     speaker: SpeakerRef::Narrator,
     ///     text: "Hello, world!".to_owned(),
+    ///     marks: Marks::none(),
+    ///     spoken: None,
     ///     render: Rendered {
     ///         voice: VoiceId::parse("en-US-Jenny")?,
     ///         utterance: Utterance::plain("Hello, world!"),
@@ -305,6 +419,66 @@ impl Transcript {
         self.revision
     }
 
+    /// Whether the transcript has been finalized: its m4b is the finished
+    /// product and its per-segment clips have been (or are being) released,
+    /// so its audio can no longer be edited. Its text stays readable.
+    #[must_use]
+    pub const fn is_finalized(&self) -> bool {
+        self.finalized
+    }
+
+    /// Marks the transcript finalized, after which
+    /// [`Self::replace_render`] refuses every edit. There is no way back:
+    /// finalizing releases the clips an edit would need. Marking an
+    /// already-finalized transcript again changes nothing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::duration::Millis;
+    /// use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
+    /// use domain::markup::Marks;
+    /// use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript, TranscriptError};
+    /// use domain::utterances::Utterance;
+    /// use uuid::Uuid;
+    ///
+    /// let render = |duration_ms| Rendered {
+    ///     voice: VoiceId::parse("en-US-Jenny").unwrap(),
+    ///     utterance: Utterance::plain("Hello, world!"),
+    ///     clip: ClipRef::from_uuid(Uuid::nil()),
+    ///     duration: Millis::new(duration_ms),
+    /// };
+    /// let mut transcript = Transcript::new(
+    ///     TranscriptId::from_uuid(Uuid::nil()),
+    ///     BookId::from_uuid(Uuid::nil()),
+    ///     EngineId::parse("azure-tts")?,
+    ///     vec![],
+    ///     vec![Segment {
+    ///         id: SegmentId::new(0),
+    ///         chapter: ChapterIdx::new(0),
+    ///         speaker: SpeakerRef::Narrator,
+    ///         text: "Hello, world!".to_owned(),
+    ///         marks: Marks::none(),
+    ///         spoken: None,
+    ///         render: render(1000),
+    ///     }],
+    /// )?;
+    /// assert!(!transcript.is_finalized());
+    ///
+    /// transcript.mark_finalized();
+    /// assert!(transcript.is_finalized());
+    ///
+    /// // Its audio can no longer change, and nothing about it moves.
+    /// let err = transcript.replace_render(SegmentId::new(0), render(2000), None);
+    /// assert_eq!(err, Err(TranscriptError::Finalized));
+    /// assert_eq!(transcript.total_duration(), Millis::new(1000));
+    /// assert_eq!(transcript.revision(), 0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn mark_finalized(&mut self) {
+        self.finalized = true;
+    }
+
     /// Returns the segment with the given `id`, if any.
     #[must_use]
     pub fn segment(&self, id: SegmentId) -> Option<&Segment> {
@@ -335,17 +509,27 @@ impl Transcript {
     }
 
     /// Replaces segment `id`'s render with `render`, returning the previous
-    /// one and bumping [`Self::revision`].
+    /// one and bumping [`Self::revision`]. `spoken` is the override this
+    /// render was made from; pass the segment's current [`Segment::spoken`]
+    /// to keep it. The render and the override change together.
     ///
     /// # Errors
-    /// [`TranscriptError::UnknownSegment`] if no segment has `id`. `self` is
-    /// left unchanged in that case.
+    /// - [`TranscriptError::Finalized`] if the transcript has been
+    ///   finalized (see [`Self::mark_finalized`]).
+    /// - [`TranscriptError::UnknownSegment`] if no segment has `id`.
+    /// - [`TranscriptError::ZeroDuration`] if `render`'s duration is zero
+    ///   (the same rule [`Self::new`] enforces; without it a saved transcript
+    ///   could never be reloaded via [`Self::from_stored`]).
+    /// - [`TranscriptError::EmptySpoken`] if `spoken` is a blank string.
+    ///
+    /// `self` is left unchanged in every case.
     ///
     /// # Examples
     ///
     /// ```
     /// use domain::duration::Millis;
     /// use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
+    /// use domain::markup::Marks;
     /// use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript, TranscriptError};
     /// use domain::utterances::Utterance;
     /// use uuid::Uuid;
@@ -369,32 +553,63 @@ impl Transcript {
     ///         chapter: ChapterIdx::new(0),
     ///         speaker: SpeakerRef::Narrator,
     ///         text: "Hello, world!".to_owned(),
+    ///         marks: Marks::none(),
+    ///         spoken: None,
     ///         render: render(1000),
     ///     }],
     /// )?;
     ///
-    /// let old = transcript.replace_render(SegmentId::new(0), render(2000))?;
+    /// let old = transcript.replace_render(SegmentId::new(0), render(2000), None)?;
     /// assert_eq!(old.duration, Millis::new(1000));
     /// assert_eq!(transcript.total_duration(), Millis::new(2000));
     /// assert_eq!(transcript.revision(), 1);
     ///
+    /// // An override is stored with the render; the text is untouched.
+    /// transcript.replace_render(SegmentId::new(0), render(2000), Some("Hi, world.".to_owned()))?;
+    /// assert_eq!(transcript.segments()[0].spoken.as_deref(), Some("Hi, world."));
+    /// assert_eq!(transcript.segments()[0].text, "Hello, world!");
+    /// assert_eq!(transcript.revision(), 2);
+    ///
+    /// // A blank override fails, leaving the transcript unchanged.
+    /// let err = transcript.replace_render(SegmentId::new(0), render(500), Some("  ".to_owned()));
+    /// assert!(matches!(err, Err(TranscriptError::EmptySpoken(_))));
+    /// assert_eq!(transcript.revision(), 2);
+    ///
     /// // An unknown segment id fails, leaving the transcript unchanged.
-    /// let err = transcript.replace_render(SegmentId::new(1), render(500));
+    /// let err = transcript.replace_render(SegmentId::new(1), render(500), None);
     /// assert!(matches!(err, Err(TranscriptError::UnknownSegment(_))));
     /// assert_eq!(transcript.total_duration(), Millis::new(2000));
-    /// assert_eq!(transcript.revision(), 1);
+    /// assert_eq!(transcript.revision(), 2);
+    ///
+    /// // A zero-duration render fails too, leaving the transcript unchanged.
+    /// let err = transcript.replace_render(SegmentId::new(0), render(0), None);
+    /// assert!(matches!(err, Err(TranscriptError::ZeroDuration(_))));
+    /// assert_eq!(transcript.total_duration(), Millis::new(2000));
+    /// assert_eq!(transcript.revision(), 2);
     /// # Ok::<(), TranscriptError>(())
     /// ```
     pub fn replace_render(
         &mut self,
         id: SegmentId,
         render: Rendered,
+        spoken: Option<String>,
     ) -> Result<Rendered, TranscriptError> {
+        if self.finalized {
+            return Err(TranscriptError::Finalized);
+        }
         let idx = usize::try_from(id.get())
             .ok()
             .filter(|&i| i < self.segments.len())
             .ok_or(TranscriptError::UnknownSegment(id))?;
-        let old = std::mem::replace(&mut self.segments[idx].render, render);
+        if render.duration.is_zero() {
+            return Err(TranscriptError::ZeroDuration(id));
+        }
+        if spoken.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return Err(TranscriptError::EmptySpoken(id));
+        }
+        let segment = &mut self.segments[idx];
+        segment.spoken = spoken;
+        let old = std::mem::replace(&mut segment.render, render);
         self.revision += 1;
         Ok(old)
     }

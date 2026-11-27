@@ -8,72 +8,66 @@
 //! `http://localhost:8000`, its own default port). `bin` calls it once at
 //! startup (`RefreshVoices`) and fails fast if it's unreachable.
 //!
-//! No dependencies beyond `std` — this is plain process orchestration, not
-//! worth a `clap`/`tokio` dependency for. See `CLAUDE.md` for why this
-//! lives outside the hexagon's crate rules, same reasoning as `web/`.
+//! `clap` parses the arguments (one flag spelling shared with `bin`, which
+//! they are forwarded to); everything else is plain `std` process
+//! orchestration. See `CLAUDE.md` for why this lives outside the hexagon's
+//! crate rules, same reasoning as `web/`.
 
-use std::env;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::thread;
 use std::time::Duration;
 
-const DEFAULT_ENGINE_URL: &str = "http://localhost:8000";
-const DEFAULT_BIND_ADDR: &str = "127.0.0.1:3000";
-const DEFAULT_OUTPUT_DIR: &str = "forge-out";
+use clap::Parser;
+
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
 
+/// Run `bin` (HTTP API) and `trunk serve` (web UI) together.
+///
+/// Does NOT start pocket-tts-adapter (a separate sibling project) — have that
+/// running first; `bin` calls it at startup and fails fast if unreachable.
+///
+/// The `--library-dir`/`--abs-*` flags are forwarded to `bin` as they are
+/// (all four, or none: `bin` checks), enabling publishing finished audiobooks
+/// into an Audiobookshelf library.
+///
+/// Every flag can instead come from its `FORGE_*` environment variable, and
+/// those are read first from a git-ignored `.env` at the repo root, so local
+/// defaults (including the Audiobookshelf API key) live there. Precedence:
+/// a flag, then the real environment, then `.env`.
+#[derive(Parser)]
 struct Args {
+    /// pocket-tts-adapter base URL.
+    #[arg(
+        long,
+        env = "FORGE_ENGINE_URL",
+        default_value = "http://localhost:8000"
+    )]
     engine_url: String,
+    /// bin's HTTP bind address.
+    #[arg(long, env = "FORGE_BIND_ADDR", default_value = "127.0.0.1:3000")]
     bind_addr: String,
+    /// bin's data directory.
+    #[arg(long, env = "FORGE_OUTPUT_DIR", default_value = "forge-out")]
     output_dir: String,
-    /// `bin`'s optional 4th positional: a GLiNER model directory for
-    /// NER-backed speaker detection. `None` means `bin` runs its
-    /// heuristic-only fallback (and says so on startup).
+    /// GLiNER model dir for NER speaker detection (e.g.
+    /// models/gliner_small-v2.1); omitted: heuristic-only.
+    #[arg(long, env = "FORGE_NER_MODEL_DIR")]
     ner_model_dir: Option<String>,
-}
-
-fn parse_args() -> Result<Args, String> {
-    let mut engine_url = DEFAULT_ENGINE_URL.to_owned();
-    let mut bind_addr = DEFAULT_BIND_ADDR.to_owned();
-    let mut output_dir = DEFAULT_OUTPUT_DIR.to_owned();
-    let mut ner_model_dir = None;
-
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--engine-url" => engine_url = args.next().ok_or("--engine-url needs a value")?,
-            "--bind-addr" => bind_addr = args.next().ok_or("--bind-addr needs a value")?,
-            "--output-dir" => output_dir = args.next().ok_or("--output-dir needs a value")?,
-            "--ner-model-dir" => {
-                ner_model_dir = Some(args.next().ok_or("--ner-model-dir needs a value")?);
-            }
-            "-h" | "--help" => {
-                print_help();
-                std::process::exit(0);
-            }
-            other => return Err(format!("unknown argument: {other} (see --help)")),
-        }
-    }
-    Ok(Args {
-        engine_url,
-        bind_addr,
-        output_dir,
-        ner_model_dir,
-    })
-}
-
-fn print_help() {
-    println!("cargo xtask — run `bin` (HTTP API) and `trunk serve` (web UI) together\n");
-    println!("Does NOT start pocket-tts-adapter (a separate sibling project) — have that");
-    println!("running first; `bin` calls it at startup and fails fast if unreachable.\n");
-    println!("Options:");
-    println!("  --engine-url URL   pocket-tts-adapter base URL (default: {DEFAULT_ENGINE_URL})");
-    println!("  --bind-addr ADDR   bin's HTTP bind address      (default: {DEFAULT_BIND_ADDR})");
-    println!("  --output-dir DIR   bin's data directory          (default: {DEFAULT_OUTPUT_DIR})");
-    println!("  --ner-model-dir D  GLiNER model dir for NER speaker detection (e.g.");
-    println!("                     models/gliner_small-v2.1); omitted: heuristic-only");
+    /// The Audiobookshelf library folder as this machine sees it.
+    #[arg(long, env = "FORGE_LIBRARY_DIR")]
+    library_dir: Option<String>,
+    /// Audiobookshelf server URL.
+    #[arg(long, env = "FORGE_ABS_URL")]
+    abs_url: Option<String>,
+    /// The Audiobookshelf library id.
+    #[arg(long, env = "FORGE_ABS_LIBRARY_ID")]
+    abs_library_id: Option<String>,
+    /// An Audiobookshelf admin's API token. Passed to `bin` through its
+    /// environment, never its arguments.
+    #[arg(long, env = "FORGE_ABS_TOKEN", hide_env_values = true)]
+    abs_token: Option<String>,
 }
 
 /// Spawns `cmd` with its stdout/stderr piped back through this process,
@@ -116,50 +110,69 @@ fn spawn_prefixed_reader<R: Read + Send + 'static>(reader: R, label: String, is_
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args() {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("error: {e}");
-            print_help();
-            return ExitCode::FAILURE;
-        }
-    };
-
     let repo_root: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask/ has a parent directory")
         .to_path_buf();
+
+    // Local defaults. Variables already in the environment win; a missing
+    // file is fine.
+    let env_file = repo_root.join(".env");
+    match dotenvy::from_path(&env_file) {
+        Ok(()) => println!("[xtask] loaded defaults from {}", env_file.display()),
+        Err(e) if e.not_found() => {}
+        Err(e) => {
+            eprintln!("error: reading {}: {e}", env_file.display());
+            return ExitCode::FAILURE;
+        }
+    }
+    let args = Args::parse();
     let web_dir = repo_root.join("web");
 
+    let mut bin_flags = vec![
+        "--engine-url".to_owned(),
+        args.engine_url.clone(),
+        "--bind-addr".to_owned(),
+        args.bind_addr.clone(),
+        "--output-dir".to_owned(),
+        args.output_dir.clone(),
+    ];
+    for (flag, value) in [
+        ("--ner-model-dir", &args.ner_model_dir),
+        ("--library-dir", &args.library_dir),
+        ("--abs-url", &args.abs_url),
+        ("--abs-library-id", &args.abs_library_id),
+    ] {
+        if let Some(value) = value {
+            bin_flags.push(flag.to_owned());
+            bin_flags.push(value.clone());
+        }
+    }
+
     let mut bin_cmd = Command::new("cargo");
-    bin_cmd.current_dir(&repo_root).args([
-        "run",
-        "--quiet",
-        "-p",
-        "bin",
-        "--",
-        &args.engine_url,
-        &args.bind_addr,
-        &args.output_dir,
-    ]);
-    // bin takes the model dir as an optional 4th positional, so it can only
-    // be passed when set — positionals have no "absent" spelling.
-    if let Some(dir) = &args.ner_model_dir {
-        bin_cmd.arg(dir);
+    bin_cmd
+        .current_dir(&repo_root)
+        // Optimized: this is the everyday way to run the app, and a debug
+        // build is several times slower at everything it does with text.
+        .args(["run", "--quiet", "--release", "-p", "bin", "--"])
+        .args(&bin_flags);
+    // The token travels only through the environment, so it never shows up
+    // in a process listing or in the echo below.
+    if let Some(token) = &args.abs_token {
+        bin_cmd.env("FORGE_ABS_TOKEN", token);
     }
 
     let mut web_cmd = Command::new("trunk");
     web_cmd.current_dir(&web_dir).arg("serve");
 
     println!(
-        "[xtask] starting bin: cargo run -p bin -- {} {} {}{}",
-        args.engine_url,
-        args.bind_addr,
-        args.output_dir,
-        args.ner_model_dir
-            .as_deref()
-            .map(|d| format!(" {d}"))
-            .unwrap_or_default()
+        "[xtask] starting bin: cargo run --release -p bin -- {}{}",
+        bin_flags.join(" "),
+        if args.abs_token.is_some() {
+            " (abs token via env)"
+        } else {
+            ""
+        }
     );
     let mut bin_child = match spawn(bin_cmd, "cargo", "bin") {
         Ok(c) => c,

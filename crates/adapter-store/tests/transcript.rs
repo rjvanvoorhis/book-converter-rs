@@ -4,6 +4,7 @@ use domain::duration::Millis;
 use domain::ids::{
     BookId, ChapterIdx, ClipRef, EngineId, SegmentId, SpeakerId, TranscriptId, VoiceId,
 };
+use domain::markup::{Marks, StyleSpan, TextStyle};
 use domain::pronunciation::Ipa;
 use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript};
 use domain::utterances::{IpaSpan, Utterance};
@@ -15,6 +16,8 @@ fn narrator_segment(id: u32, text: &str, clip_seed: u128) -> Segment {
         chapter: ChapterIdx::new(0),
         speaker: SpeakerRef::Narrator,
         text: text.to_owned(),
+        marks: Marks::none(),
+        spoken: None,
         render: Rendered {
             voice: VoiceId::parse("en-US-Jenny").unwrap(),
             utterance: Utterance::plain(text),
@@ -53,6 +56,18 @@ async fn transcript_round_trips_with_ipa_and_cast_speakers() {
                 chapter: ChapterIdx::new(0),
                 speaker: SpeakerRef::Character(gandalf),
                 text: dialogue.to_owned(),
+                marks: Marks::new(vec![
+                    StyleSpan {
+                        range: 0..5,
+                        style: TextStyle::Italic,
+                    },
+                    StyleSpan {
+                        range: 0..11,
+                        style: TextStyle::Bold,
+                    },
+                ])
+                .unwrap(),
+                spoken: Some("Gandalf! TAR-lock.".to_owned()),
                 render: Rendered {
                     voice: VoiceId::parse("en-US-Davis").unwrap(),
                     utterance: cast_utterance,
@@ -67,7 +82,11 @@ async fn transcript_round_trips_with_ipa_and_cast_speakers() {
     // Bump the revision before saving, so we can confirm it survives the
     // round trip instead of silently resetting to 0.
     transcript
-        .replace_render(SegmentId::new(0), narrator_segment(0, "Intro.", 4).render)
+        .replace_render(
+            SegmentId::new(0),
+            narrator_segment(0, "Intro.", 4).render,
+            None,
+        )
         .unwrap();
     assert_eq!(transcript.revision(), 1);
 
@@ -84,6 +103,15 @@ async fn transcript_round_trips_with_ipa_and_cast_speakers() {
         reloaded.segments()[1].speaker,
         SpeakerRef::Character(gandalf)
     );
+
+    // Finalizing survives the round trip too.
+    assert!(!reloaded.is_finalized());
+    let mut finalized = reloaded;
+    finalized.mark_finalized();
+    store.save(&finalized).await.unwrap();
+    let reloaded = store.get(transcript_id).await.unwrap().unwrap();
+    assert!(reloaded.is_finalized());
+    assert_eq!(reloaded, finalized);
 }
 
 #[tokio::test]
@@ -116,4 +144,50 @@ async fn find_by_book_returns_only_that_books_transcripts() {
     let found = store.find_by_book(book_a).await.unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id(), transcript_a.id());
+}
+
+#[tokio::test]
+async fn list_summaries_reports_every_transcript_without_its_segments() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let book = BookId::from_uuid(Uuid::from_u128(3));
+    let editable_id = TranscriptId::from_uuid(Uuid::from_u128(1));
+    let finalized_id = TranscriptId::from_uuid(Uuid::from_u128(2));
+
+    let mut editable = Transcript::new(
+        editable_id,
+        book,
+        EngineId::parse("azure-tts").unwrap(),
+        vec![],
+        vec![narrator_segment(0, "Intro.", 4)],
+    )
+    .unwrap();
+    editable
+        .replace_render(
+            SegmentId::new(0),
+            narrator_segment(0, "Intro.", 5).render,
+            None,
+        )
+        .unwrap();
+    let mut finalized = Transcript::new(
+        finalized_id,
+        book,
+        EngineId::parse("azure-tts").unwrap(),
+        vec![],
+        vec![narrator_segment(0, "Intro.", 6)],
+    )
+    .unwrap();
+    finalized.mark_finalized();
+    store.save(&editable).await.unwrap();
+    store.save(&finalized).await.unwrap();
+
+    let mut summaries = store.list_summaries().await.unwrap();
+    summaries.sort_by_key(|s| s.id);
+
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].id, editable_id);
+    assert_eq!(summaries[0].book, book);
+    assert_eq!(summaries[0].revision, 1);
+    assert!(!summaries[0].finalized);
+    assert_eq!(summaries[1].id, finalized_id);
+    assert!(summaries[1].finalized);
 }

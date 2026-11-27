@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{delete, get, get_optional, put, ApiError, Collection, API_BASE};
+use super::{delete, get, get_optional, put, ApiError, Collection, Link, API_BASE};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -31,6 +31,10 @@ pub struct Segment {
     pub speaker: SpeakerRef,
     pub text: String,
     pub start_ms: u64,
+    /// What the engine is asked to say instead of `text`, when someone
+    /// edited it. Absent from servers that predate spoken overrides.
+    #[serde(default)]
+    pub spoken: Option<String>,
     pub render: Rendered,
 }
 
@@ -38,7 +42,13 @@ pub struct Segment {
 pub struct Transcript {
     pub id: String,
     pub book: String,
+    pub engine: String,
     pub revision: u64,
+    /// The m4b is the finished product and every segment's clip has been
+    /// deleted: the text is still readable, but nothing can be played,
+    /// analyzed, reviewed, or finalized again.
+    #[serde(default)]
+    pub finalized: bool,
     pub segments: Vec<Segment>,
 }
 
@@ -62,6 +72,8 @@ pub struct TranscriptSummary {
     pub book: String,
     pub engine: String,
     pub revision: u64,
+    #[serde(default)]
+    pub finalized: bool,
 }
 
 /// Every transcript generated for `book_id` so far — empty if it never has
@@ -98,11 +110,34 @@ pub async fn get_analysis(transcript_id: &str) -> Result<Option<Analysis>, ApiEr
     get_optional(&format!("/transcripts/{transcript_id}/analysis")).await
 }
 
+/// Mirrors `adapter_http`'s `LibraryStateDto`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LibraryState {
+    /// Also what a backend older than this field reports.
+    #[default]
+    NotInLibrary,
+    InLibrary,
+    OtherTranscript {
+        transcript: String,
+    },
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct FinalizedAudio {
     pub revision: u64,
-    #[allow(dead_code)]
-    pub path: String,
+    #[serde(default)]
+    pub library: LibraryState,
+    #[serde(default, rename = "_links")]
+    pub links: Vec<Link>,
+}
+
+impl FinalizedAudio {
+    /// Whether the server advertises publishing (a library is configured).
+    #[must_use]
+    pub fn can_publish(&self) -> bool {
+        self.links.iter().any(|l| l.rel == "publish")
+    }
 }
 
 /// `None` if `FinalizeAudiobook` hasn't been run against this transcript yet.

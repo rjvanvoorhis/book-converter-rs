@@ -3,16 +3,17 @@
 //! trait per entity, grown method-by-method as the use case that needs each
 //! method is built.
 
-use std::future::Future;
+use std::{future::Future, num::NonZeroU32};
 
 use domain::{
     analysis::Analysis,
     attribution::Attribution,
-    book::Book,
+    book::{Book, BookSource},
     casting::Casting,
     finalized_audio::FinalizedAudio,
     ids::{BookId, DictId, EngineId, SeriesId, SpeakerId, TranscriptId},
     pronunciation::PronunciationDict,
+    publication::{LibraryEntry, LibraryLink},
     review::Review,
     series::Series,
     speaker::Speaker,
@@ -96,6 +97,118 @@ impl<T: SpeakerRepository + Sync> SpeakerRepository for &T {
         id: SpeakerId,
     ) -> impl Future<Output = Result<(), SpeakerRepositoryError>> + Send {
         (**self).delete(id)
+    }
+}
+
+/// Which slice of a listing to return: page `number` (1-based) of `size`
+/// items each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageRequest {
+    /// The page, counting from 1.
+    pub number: NonZeroU32,
+    /// How many items a page holds.
+    pub size: NonZeroU32,
+}
+
+impl PageRequest {
+    /// How many items precede this page.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::num::NonZeroU32;
+    /// use app::ports::persistence::PageRequest;
+    ///
+    /// let third = PageRequest {
+    ///     number: NonZeroU32::new(3).unwrap(),
+    ///     size: NonZeroU32::new(50).unwrap(),
+    /// };
+    /// assert_eq!(third.offset(), 100);
+    /// ```
+    #[must_use]
+    pub const fn offset(self) -> u64 {
+        (self.number.get() as u64 - 1) * self.size.get() as u64
+    }
+}
+
+/// One page of a listing, and how many items the whole listing holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page<T> {
+    /// This page's items, in the listing's order. Empty past the last page.
+    pub items: Vec<T>,
+    /// The number of items across every page.
+    pub total: u64,
+}
+
+/// A book as a listing shows it: who it is, how big it is, and what the
+/// pipeline has done for it. Holds facts, not a computed "stage"; how to
+/// summarize them is the caller's presentation choice. Carries no chapter
+/// text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookOverview {
+    /// [`Book::id`].
+    pub id: BookId,
+    /// [`Book::title`].
+    pub title: String,
+    /// [`Book::author`].
+    pub author: String,
+    /// [`Book::source`].
+    pub source: BookSource,
+    /// How many chapters the book has.
+    pub chapters: u64,
+    /// [`Book::word_count`], as recorded when the book was saved.
+    pub words: u64,
+    /// Whether `ExtractSpeakers` has stored an attribution for it.
+    pub speakers_detected: bool,
+    /// Every transcript generated for it, in no particular order.
+    pub transcripts: Vec<TranscriptOverview>,
+    /// The transcript whose audio is in the audiobook library, if any.
+    pub in_library: Option<TranscriptId>,
+    /// The library work this book is linked to
+    /// ([`LibraryLink::work`]), if any.
+    pub library_work: Option<String>,
+}
+
+/// One transcript in a [`BookOverview`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptOverview {
+    /// The transcript, without its segments.
+    pub summary: TranscriptSummary,
+    /// The transcript revision its m4b was written at, if it has one. The
+    /// m4b is current when this equals `summary.revision`.
+    pub m4b_revision: Option<u64>,
+}
+
+/// An opaque failure from a [`BookOverviews`]' backing store.
+#[derive(Debug, thiserror::Error)]
+#[error("book overviews error: {0}")]
+pub struct BookOverviewsError(#[source] pub Box<dyn std::error::Error + Send + Sync>);
+
+/// The read side of the books listing: [`BookOverview`]s by page.
+///
+/// A port of its own, not a use case composed from the repositories,
+/// because the cost of a page must not depend on the size of the library or
+/// of any book: an implementation answers from what it recorded when each
+/// book, transcript, attribution, finished audio and library record was
+/// saved, and never loads a chapter body or a transcript's segments.
+pub trait BookOverviews {
+    /// Returns `page` of every known book's overview, ordered by title
+    /// (ignoring case), then id, so pages are stable.
+    ///
+    /// # Errors
+    /// [`BookOverviewsError`] if the backing store fails.
+    fn list(
+        &self,
+        page: PageRequest,
+    ) -> impl Future<Output = Result<Page<BookOverview>, BookOverviewsError>> + Send;
+}
+
+impl<T: BookOverviews + Sync> BookOverviews for &T {
+    fn list(
+        &self,
+        page: PageRequest,
+    ) -> impl Future<Output = Result<Page<BookOverview>, BookOverviewsError>> + Send {
+        (**self).list(page)
     }
 }
 
@@ -396,6 +509,17 @@ pub trait TranscriptRepository {
         book: BookId,
     ) -> impl Future<Output = Result<Vec<Transcript>, TranscriptRepositoryError>> + Send;
 
+    /// Returns a [`TranscriptSummary`] of every stored transcript, in no
+    /// particular order. A transcript of a long book holds thousands of
+    /// segments, so a listing that only needs to know which transcripts exist
+    /// (the books page) asks for this rather than every full [`Transcript`].
+    ///
+    /// # Errors
+    /// [`TranscriptRepositoryError`] if the backing store fails.
+    fn list_summaries(
+        &self,
+    ) -> impl Future<Output = Result<Vec<TranscriptSummary>, TranscriptRepositoryError>> + Send;
+
     /// Removes the transcript with `id`, if one exists. A no-op if it
     /// doesn't — deleting something already gone isn't a failure.
     ///
@@ -405,6 +529,30 @@ pub trait TranscriptRepository {
         &self,
         id: TranscriptId,
     ) -> impl Future<Output = Result<(), TranscriptRepositoryError>> + Send;
+}
+
+/// A stored [`Transcript`]'s identity and edit state, without its segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptSummary {
+    /// [`Transcript::id`].
+    pub id: TranscriptId,
+    /// [`Transcript::book`].
+    pub book: BookId,
+    /// [`Transcript::revision`].
+    pub revision: u64,
+    /// [`Transcript::is_finalized`].
+    pub finalized: bool,
+}
+
+impl From<&Transcript> for TranscriptSummary {
+    fn from(transcript: &Transcript) -> Self {
+        Self {
+            id: transcript.id(),
+            book: transcript.book(),
+            revision: transcript.revision(),
+            finalized: transcript.is_finalized(),
+        }
+    }
 }
 
 impl<T: TranscriptRepository + Sync> TranscriptRepository for &T {
@@ -427,6 +575,13 @@ impl<T: TranscriptRepository + Sync> TranscriptRepository for &T {
         book: BookId,
     ) -> impl Future<Output = Result<Vec<Transcript>, TranscriptRepositoryError>> + Send {
         (**self).find_by_book(book)
+    }
+
+    fn list_summaries(
+        &self,
+    ) -> impl Future<Output = Result<Vec<TranscriptSummary>, TranscriptRepositoryError>> + Send
+    {
+        (**self).list_summaries()
     }
 
     fn delete(
@@ -558,6 +713,117 @@ impl<T: FinalizedAudioRepository + Sync> FinalizedAudioRepository for &T {
         transcript: TranscriptId,
     ) -> impl Future<Output = Result<(), FinalizedAudioRepositoryError>> + Send {
         (**self).delete(transcript)
+    }
+}
+
+/// An opaque failure from a [`LibraryEntryRepository`]'s backing store.
+#[derive(Debug, thiserror::Error)]
+#[error("library entry repository error: {0}")]
+pub struct LibraryEntryRepositoryError(#[source] pub Box<dyn std::error::Error + Send + Sync>);
+
+/// Persists what ties a book to the audiobook library, each keyed by book:
+/// its [`LibraryEntry`] (which transcript's audio is there) and its
+/// [`LibraryLink`] (which library work the book is). Saving replaces the
+/// book's previous record of that kind. One trait for both because every
+/// reader of one needs the other, and they share a store.
+pub trait LibraryEntryRepository {
+    /// Creates or updates `link`, keyed by [`LibraryLink::book`].
+    ///
+    /// # Errors
+    /// [`LibraryEntryRepositoryError`] if the backing store fails.
+    fn save_link(
+        &self,
+        link: &LibraryLink,
+    ) -> impl Future<Output = Result<(), LibraryEntryRepositoryError>> + Send;
+
+    /// Returns the link for `book`, or `None` if it isn't linked to a
+    /// library work.
+    ///
+    /// # Errors
+    /// [`LibraryEntryRepositoryError`] if the backing store fails.
+    fn get_link(
+        &self,
+        book: BookId,
+    ) -> impl Future<Output = Result<Option<LibraryLink>, LibraryEntryRepositoryError>> + Send;
+
+    /// Returns every link, in no particular order.
+    ///
+    /// # Errors
+    /// [`LibraryEntryRepositoryError`] if the backing store fails.
+    fn list_links(
+        &self,
+    ) -> impl Future<Output = Result<Vec<LibraryLink>, LibraryEntryRepositoryError>> + Send;
+
+    /// Creates or updates `entry`, keyed by [`LibraryEntry::book`].
+    ///
+    /// # Errors
+    /// [`LibraryEntryRepositoryError`] if the backing store fails.
+    fn save(
+        &self,
+        entry: &LibraryEntry,
+    ) -> impl Future<Output = Result<(), LibraryEntryRepositoryError>> + Send;
+
+    /// Returns the entry for `book`, or `None` if none of its transcripts
+    /// is in the library.
+    ///
+    /// # Errors
+    /// [`LibraryEntryRepositoryError`] if the backing store fails.
+    fn get(
+        &self,
+        book: BookId,
+    ) -> impl Future<Output = Result<Option<LibraryEntry>, LibraryEntryRepositoryError>> + Send;
+
+    /// Removes the entry for `book`. A no-op if it has none.
+    ///
+    /// # Errors
+    /// [`LibraryEntryRepositoryError`] if the backing store fails.
+    fn delete(
+        &self,
+        book: BookId,
+    ) -> impl Future<Output = Result<(), LibraryEntryRepositoryError>> + Send;
+}
+
+impl<T: LibraryEntryRepository + Sync> LibraryEntryRepository for &T {
+    fn save_link(
+        &self,
+        link: &LibraryLink,
+    ) -> impl Future<Output = Result<(), LibraryEntryRepositoryError>> + Send {
+        (**self).save_link(link)
+    }
+
+    fn get_link(
+        &self,
+        book: BookId,
+    ) -> impl Future<Output = Result<Option<LibraryLink>, LibraryEntryRepositoryError>> + Send {
+        (**self).get_link(book)
+    }
+
+    fn list_links(
+        &self,
+    ) -> impl Future<Output = Result<Vec<LibraryLink>, LibraryEntryRepositoryError>> + Send {
+        (**self).list_links()
+    }
+
+    fn save(
+        &self,
+        entry: &LibraryEntry,
+    ) -> impl Future<Output = Result<(), LibraryEntryRepositoryError>> + Send {
+        (**self).save(entry)
+    }
+
+    fn get(
+        &self,
+        book: BookId,
+    ) -> impl Future<Output = Result<Option<LibraryEntry>, LibraryEntryRepositoryError>> + Send
+    {
+        (**self).get(book)
+    }
+
+    fn delete(
+        &self,
+        book: BookId,
+    ) -> impl Future<Output = Result<(), LibraryEntryRepositoryError>> + Send {
+        (**self).delete(book)
     }
 }
 

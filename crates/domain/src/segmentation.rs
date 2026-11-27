@@ -4,6 +4,7 @@ use crate::{
     attribution::{Attribution, SpeakerLabel},
     book::Book,
     ids::ChapterIdx,
+    markup::{Marks, StyleSpan},
 };
 
 /// A soft target for segment length, in characters.
@@ -34,6 +35,8 @@ pub struct SegmentDraft {
     pub speaker: Option<SpeakerLabel>,
     /// The segment's text.
     pub text: String,
+    /// Formatting spans, as byte ranges into `text`.
+    pub marks: Marks,
 }
 
 /// Splits `book`'s chapters into [`SegmentDraft`]s, using `attribution` to
@@ -52,6 +55,7 @@ pub struct SegmentDraft {
 /// use domain::attribution::{Attribution, ContentHash, DialogueSpan, SpeakerLabel};
 /// use domain::book::{Book, BookSource, Chapter};
 /// use domain::ids::{BookId, ChapterIdx};
+/// use domain::markup::{Marks, StyleSpan, TextStyle};
 /// use domain::segmentation::{segment, SegmentLimits};
 /// use uuid::Uuid;
 ///
@@ -59,7 +63,13 @@ pub struct SegmentDraft {
 /// let body = format!("Intro one.\n\nIntro two.\n\n{dialogue}\n\nThen she left.");
 /// let start = body.find(dialogue).unwrap();
 ///
-/// let chapters = vec![Chapter::new(None, body).unwrap()];
+/// let two = body.find("two").unwrap();
+/// let marks = Marks::new(vec![
+///     StyleSpan { range: two..two + 3, style: TextStyle::Italic },
+///     StyleSpan { range: start..start + dialogue.len(), style: TextStyle::Italic },
+/// ])
+/// .unwrap();
+/// let chapters = vec![Chapter::with_marks(None, body, marks).unwrap()];
 /// let book = Book::new(
 ///     BookId::from_uuid(Uuid::nil()),
 ///     "Title",
@@ -93,6 +103,18 @@ pub struct SegmentDraft {
 /// assert_eq!(generous[2].speaker, None);
 /// assert_eq!(generous[2].text, "Then she left.");
 ///
+/// // Marks follow the text into the draft that now holds it.
+/// let at = "Intro one.\n\nIntro ".len();
+/// assert_eq!(
+///     generous[0].marks.spans(),
+///     [StyleSpan { range: at..at + 3, style: TextStyle::Italic }]
+/// );
+/// assert_eq!(
+///     generous[1].marks.spans(),
+///     [StyleSpan { range: 0..dialogue.len(), style: TextStyle::Italic }]
+/// );
+/// assert!(generous[2].marks.is_empty());
+///
 /// // A tight target keeps every paragraph separate instead.
 /// let tight = segment(&book, &attribution, SegmentLimits { target_chars: 5 });
 /// assert_eq!(tight.len(), 4);
@@ -123,6 +145,8 @@ pub fn segment(book: &Book, attribution: &Attribution, limits: SegmentLimits) ->
                 chapter_idx,
                 None,
                 &body[pos..span.range.start],
+                pos,
+                chapter.marks(),
                 limits.target_chars,
             );
             push_run(
@@ -130,6 +154,8 @@ pub fn segment(book: &Book, attribution: &Attribution, limits: SegmentLimits) ->
                 chapter_idx,
                 Some(&span.label),
                 &body[span.range.start..span.range.end],
+                span.range.start,
+                chapter.marks(),
                 limits.target_chars,
             );
             pos = span.range.end;
@@ -139,6 +165,8 @@ pub fn segment(book: &Book, attribution: &Attribution, limits: SegmentLimits) ->
             chapter_idx,
             None,
             &body[pos..],
+            pos,
+            chapter.marks(),
             limits.target_chars,
         );
     }
@@ -149,42 +177,140 @@ pub fn segment(book: &Book, attribution: &Attribution, limits: SegmentLimits) ->
 /// Splits `text` into blank-line-separated paragraphs and packs them into
 /// one or more [`SegmentDraft`]s, greedily, toward `target_chars`, pushing
 /// each onto `drafts`. Produces nothing if `text` has no non-empty
-/// paragraphs.
+/// paragraphs. `base` is where `text` starts in the chapter body, and
+/// `marks` are the chapter's, re-based onto each draft's text.
 fn push_run(
     drafts: &mut Vec<SegmentDraft>,
     chapter: ChapterIdx,
     speaker: Option<&SpeakerLabel>,
     text: &str,
+    base: usize,
+    marks: &Marks,
     target_chars: usize,
 ) {
-    let mut paragraphs = text
-        .split("\n\n")
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .peekable();
+    // (offset of the trimmed paragraph in the chapter body, its text)
+    let mut paragraphs = Vec::new();
+    let mut offset = base;
+    for part in text.split("\n\n") {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            let lead = part.len() - part.trim_start().len();
+            paragraphs.push((offset + lead, trimmed));
+        }
+        offset += part.len() + 2;
+    }
 
     let mut current = String::new();
-    while let Some(paragraph) = paragraphs.next() {
+    let mut spans: Vec<StyleSpan> = Vec::new();
+    let last = paragraphs.len().saturating_sub(1);
+    for (i, &(start, paragraph)) in paragraphs.iter().enumerate() {
         if current.is_empty() {
-            current.push_str(paragraph);
+            // First paragraph of a draft: nothing to separate from.
         } else if current.len() + 2 + paragraph.len() <= target_chars {
             current.push_str("\n\n");
-            current.push_str(paragraph);
         } else {
             drafts.push(SegmentDraft {
                 chapter,
                 speaker: speaker.cloned(),
                 text: std::mem::take(&mut current),
+                marks: Marks::from_trusted(std::mem::take(&mut spans)),
             });
-            current.push_str(paragraph);
         }
+        let at = current.len();
+        current.push_str(paragraph);
+        spans.extend(marks.window(start..start + paragraph.len(), at));
 
-        if paragraphs.peek().is_none() {
+        if i == last {
             drafts.push(SegmentDraft {
                 chapter,
                 speaker: speaker.cloned(),
                 text: std::mem::take(&mut current),
+                marks: Marks::from_trusted(std::mem::take(&mut spans)),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        attribution::ContentHash,
+        book::{BookSource, Chapter},
+        ids::BookId,
+        markup::TextStyle,
+    };
+    use uuid::Uuid;
+
+    fn drafts_for(body: &str, marks: Vec<StyleSpan>, target_chars: usize) -> Vec<SegmentDraft> {
+        let chapters =
+            vec![Chapter::with_marks(None, body.to_owned(), Marks::new(marks).unwrap()).unwrap()];
+        let book = Book::new(
+            BookId::from_uuid(Uuid::nil()),
+            "Title",
+            "Author",
+            BookSource::Epub,
+            chapters.clone(),
+        )
+        .unwrap();
+        let attribution = Attribution::new(
+            book.id(),
+            &chapters,
+            ContentHash::new("h").unwrap(),
+            Vec::new(),
+        )
+        .unwrap();
+        segment(&book, &attribution, SegmentLimits { target_chars })
+    }
+
+    #[test]
+    fn mark_across_two_paragraphs_splits_into_one_span_per_paragraph() {
+        // "alpha\n\nbeta": italic from 2 ("pha") through 9 ("be").
+        let drafts = drafts_for(
+            "alpha\n\nbeta",
+            vec![StyleSpan {
+                range: 2..9,
+                style: TextStyle::Italic,
+            }],
+            100,
+        );
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].text, "alpha\n\nbeta");
+        assert_eq!(
+            drafts[0].marks.spans(),
+            [
+                StyleSpan {
+                    range: 2..5,
+                    style: TextStyle::Italic
+                },
+                StyleSpan {
+                    range: 7..9,
+                    style: TextStyle::Italic
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn trimmed_leading_whitespace_shifts_the_span() {
+        // "  word": the paragraph is trimmed to "word"; italic covers "word".
+        let drafts = drafts_for(
+            "first\n\n  word",
+            vec![StyleSpan {
+                range: 9..13,
+                style: TextStyle::Italic,
+            }],
+            5,
+        );
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(drafts[1].text, "word");
+        assert_eq!(
+            drafts[1].marks.spans(),
+            [StyleSpan {
+                range: 0..4,
+                style: TextStyle::Italic
+            }]
+        );
+        assert!(drafts[0].marks.is_empty());
     }
 }

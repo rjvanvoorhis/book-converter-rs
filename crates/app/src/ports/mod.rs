@@ -10,6 +10,7 @@
 pub mod engine;
 pub mod extraction;
 pub mod jobs;
+pub mod library;
 pub mod media;
 pub mod persistence;
 pub mod system;

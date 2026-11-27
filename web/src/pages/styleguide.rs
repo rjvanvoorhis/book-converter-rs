@@ -19,9 +19,12 @@ use std::collections::BTreeMap;
 
 use leptos::prelude::*;
 
+use crate::api::audit::LibraryState;
+use crate::api::library::BookStage;
 use crate::components::{
-    Alert, Badge, DictEntries, DictEntriesEditor, EmptyState, ErrorBanner, Glyph, Icon, IconSize,
-    ProgressBar, Tag, Tone,
+    Alert, Badge, BookStageBadge, DictEntries, DictEntriesEditor, EmptyState, ErrorBanner,
+    FilterToggle, Glyph, Icon, IconSize, LibraryBadge, MenuAction, MenuButton, MenuOption,
+    MenuSelect, ProgressBar, Tag, Tone,
 };
 
 /// Sets `data-theme` on `<html>` so both palettes can be checked without
@@ -95,6 +98,7 @@ pub fn Styleguide() -> impl IntoView {
         <FormControls />
         <DictEditorDemo />
         <Badges />
+        <FilterControls />
         <StatusVocabulary />
         <Progress />
         <Alerts />
@@ -458,6 +462,7 @@ fn FormControls() -> impl IntoView {
                     "Source type"
                     <select>
                         <option>"epub"</option>
+                        <option>"AO3 HTML download"</option>
                         <option>"folder of text files"</option>
                     </select>
                 </label>
@@ -569,12 +574,144 @@ fn Badges() -> impl IntoView {
                 <Badge tone=Tone::Warning label="3 flagged" />
             </div>
 
+            <h3 class="sg-group">"Library"</h3>
+            <div class="cluster">
+                <LibraryBadge library=LibraryState::InLibrary />
+                <LibraryBadge library=LibraryState::OtherTranscript {
+                    transcript: "00000000-0000-0000-0000-000000000000".to_string(),
+                } />
+            </div>
+
+            <h3 class="sg-group">"Book stage"</h3>
+            <div class="cluster">
+                {BookStage::ALL
+                    .into_iter()
+                    .map(|stage| view! { <BookStageBadge stage=stage /> })
+                    .collect_view()}
+            </div>
+
             <h3 class="sg-group">"Tags"</h3>
             <div class="cluster">
                 <Tag label="ordered" />
                 <Tag label="epub" />
                 <Tag label="ipa" />
                 <Tag label="respelling" />
+            </div>
+        </section>
+    }
+}
+
+#[component]
+fn FilterControls() -> impl IntoView {
+    let status = RwSignal::new("failed");
+    let kind = RwSignal::new(String::new());
+    let statuses = [
+        ("all", None, Tone::Neutral, "All", 81_usize),
+        (
+            "succeeded",
+            Some(Glyph::Check),
+            Tone::Success,
+            "Succeeded",
+            77,
+        ),
+        ("failed", Some(Glyph::Close), Tone::Danger, "Failed", 1),
+        (
+            "cancelled",
+            Some(Glyph::Close),
+            Tone::Neutral,
+            "Cancelled",
+            3,
+        ),
+    ];
+    let kinds = Signal::derive(|| {
+        [
+            ("", "All kinds", 81),
+            ("generate_sample", "Voice sample", 31),
+            ("finalize_audiobook", "Finalize audiobook", 18),
+        ]
+        .into_iter()
+        .map(|(value, label, count)| MenuOption {
+            value: value.to_owned(),
+            label: label.to_owned(),
+            count: Some(count),
+        })
+        .collect::<Vec<_>>()
+    });
+    view! {
+        <section class="panel">
+            <h2>"Filter controls"</h2>
+            <p class="hint">
+                "A filter bar is one quiet line: options as plain text toggles with counts "
+                "(a status toggle's glyph carries its tone; the pressed one is underlined), and "
+                "longer lists behind a MenuSelect, whose menu the app draws. Click a pressed "
+                "toggle to clear it."
+            </p>
+            <div class="filter-line">
+                <div class="text-toggles" role="group" aria-label="Status">
+                    {statuses
+                        .into_iter()
+                        .map(|(key, glyph, tone, label, count)| {
+                            let pressed = Signal::derive(move || status.get() == key);
+                            let click = move || status.set(key);
+                            match glyph {
+                                Some(g) => view! {
+                                    <FilterToggle label=label glyph=g tone=tone count=count pressed=pressed on_click=click />
+                                }
+                                    .into_any(),
+                                None => view! {
+                                    <FilterToggle label=label tone=tone count=count pressed=pressed on_click=click />
+                                }
+                                    .into_any(),
+                            }
+                        })
+                        .collect_view()}
+                </div>
+                <div class="cluster">
+                    <MenuSelect name="Kind" options=kinds value=kind />
+                    <button class="btn btn-danger btn-sm">
+                        <Icon glyph=Glyph::Trash size=IconSize::Sm />
+                        "Delete 1 finished"
+                    </button>
+                </div>
+            </div>
+
+            <h3 class="sg-group">"Selection bar and MenuButton"</h3>
+            <p class="hint">
+                "Shown above a selectable table while rows are checked: the count, bulk actions, "
+                "and a way out. MenuButton is MenuSelect's sibling for actions rather than values "
+                "— picking an item runs it. An item that would do nothing is disabled, with the "
+                "reason as its hint."
+            </p>
+            <div class="selection-bar">
+                <span class="selection-count">"3 selected"</span>
+                <MenuButton
+                    label="Add to series"
+                    glyph=Glyph::Plus
+                    actions=Signal::derive(|| {
+                        vec![
+                            MenuAction {
+                                value: "a".to_owned(),
+                                label: "The Avatar cycle".to_owned(),
+                                hint: Some("4 books".to_owned()),
+                                disabled: false,
+                            },
+                            MenuAction {
+                                value: "b".to_owned(),
+                                label: "Short works".to_owned(),
+                                hint: Some("already in".to_owned()),
+                                disabled: true,
+                            },
+                            MenuAction {
+                                value: "new".to_owned(),
+                                label: "New series\u{2026}".to_owned(),
+                                hint: None,
+                                disabled: false,
+                            },
+                        ]
+                    })
+                    on_select=|_| {}
+                />
+                <button class="btn btn-ghost btn-sm">"Clear selection"</button>
             </div>
         </section>
     }
@@ -617,6 +754,52 @@ fn StatusVocabulary() -> impl IntoView {
         ("Finalized", "current", "Success", "Check", "Finalized"),
         ("Finalized", "revision moved", "Warning", "Warning", "Stale"),
         ("Finalized", "absent", "Neutral", "—", "Not finalized"),
+        (
+            "Library",
+            "this transcript in library",
+            "Success",
+            "Check",
+            "In library",
+        ),
+        (
+            "Library",
+            "another transcript of the book in library",
+            "Info",
+            "ArrowRight",
+            "Other version in library (a link) + Replace action",
+        ),
+        (
+            "Library",
+            "nothing of the book in library",
+            "—",
+            "—",
+            "no badge (Send to library action)",
+        ),
+        ("Book", "extracted only", "Neutral", "—", "Not generated"),
+        (
+            "Book",
+            "speakers detected",
+            "Neutral",
+            "Users",
+            "Speakers found",
+        ),
+        (
+            "Book",
+            "a transcript, no m4b",
+            "Info",
+            "Waveform",
+            "Generated",
+        ),
+        ("Book", "only stale m4bs", "Warning", "Warning", "Stale m4b"),
+        ("Book", "a current m4b", "Success", "Check", "Finalized"),
+        ("Book", "audio in library", "Success", "Check", "In library"),
+        (
+            "Segment",
+            "spoken text edited",
+            "Neutral",
+            "Edit",
+            "Spoken as edited",
+        ),
         ("Voice sample", "rendered", "—", "Play", "icon-only button"),
         (
             "Voice sample",
@@ -754,7 +937,7 @@ fn DataTable() -> impl IntoView {
                     </thead>
                     <tbody>
                         <tr>
-                            <td>"generate_audiobook"</td>
+                            <td>"Generate audiobook"</td>
                             <td>
                                 <Badge tone=Tone::Info label="Running" glyph=Glyph::Spinner />
                             </td>
@@ -765,7 +948,7 @@ fn DataTable() -> impl IntoView {
                             </td>
                         </tr>
                         <tr>
-                            <td>"extract_book"</td>
+                            <td>"Extract book"</td>
                             <td>
                                 <Badge tone=Tone::Success label="Succeeded" glyph=Glyph::Check />
                             </td>
@@ -774,7 +957,7 @@ fn DataTable() -> impl IntoView {
                             <td class="col-actions"></td>
                         </tr>
                         <tr>
-                            <td>"analyze_segments"</td>
+                            <td>"Analyze audio"</td>
                             <td>
                                 <Badge tone=Tone::Danger label="Failed" glyph=Glyph::Close />
                             </td>
@@ -783,7 +966,7 @@ fn DataTable() -> impl IntoView {
                             <td class="col-actions"></td>
                         </tr>
                         <tr>
-                            <td>"finalize_audiobook"</td>
+                            <td>"Finalize audiobook"</td>
                             <td>
                                 <Badge tone=Tone::Neutral label="Queued" glyph=Glyph::Clock />
                             </td>
@@ -899,7 +1082,7 @@ fn Empties() -> impl IntoView {
             <EmptyState
                 glyph=Glyph::Book
                 title="No books yet"
-                body="Add an epub or a folder of text files to extract your first book."
+                body="Add an epub, an AO3 HTML download, or a folder of text files to extract your first book."
             >
                 <button class="btn btn-primary">
                     <Icon glyph=Glyph::Plus size=IconSize::Sm />
@@ -1033,6 +1216,75 @@ fn ReadingZones() -> impl IntoView {
                         </button>
                         <button class="btn btn-ghost btn-icon btn-sm" aria-label="Mark flagged">
                             <Icon glyph=Glyph::Flag size=IconSize::Sm />
+                        </button>
+                    </span>
+                </li>
+            </ul>
+
+            <h3 class="sg-group">"Editing a segment: spoken override, pending, editor"</h3>
+            <ul class="segment-list">
+                <li class="segment-row">
+                    <button class="btn btn-icon btn-sm" aria-label="Play segment 20">
+                        <Icon glyph=Glyph::Play size=IconSize::Sm />
+                    </button>
+                    <div class="segment-main">
+                        <span class="segment-text">
+                            "\"Tarrlok will see you now,\" said the guard."
+                        </span>
+                        <div class="segment-spoken">
+                            <Badge tone=Tone::Neutral label="Spoken as edited" glyph=Glyph::Edit />
+                            <span>"\"TAR-lock will see you now,\" said the guard."</span>
+                        </div>
+                    </div>
+                    <span class="review-controls">
+                        <button class="btn btn-ghost btn-icon btn-sm" aria-label="Edit segment 20">
+                            <Icon glyph=Glyph::Edit size=IconSize::Sm />
+                        </button>
+                    </span>
+                </li>
+                <li class="segment-row is-pending">
+                    <button class="btn btn-icon btn-sm" aria-label="Play segment 21">
+                        <Icon glyph=Glyph::Play size=IconSize::Sm />
+                    </button>
+                    <div class="segment-main">
+                        <span class="segment-text">
+                            "He ran, but that would mean-NOOOoooooooo!!!"
+                        </span>
+                    </div>
+                    <span class="review-controls">
+                        <button class="btn btn-ghost btn-icon btn-sm" aria-label="Edit segment 21">
+                            <Icon glyph=Glyph::Edit size=IconSize::Sm />
+                        </button>
+                    </span>
+                </li>
+                <li class="segment-row">
+                    <button class="btn btn-icon btn-sm" aria-label="Play segment 22">
+                        <Icon glyph=Glyph::Play size=IconSize::Sm />
+                    </button>
+                    <div class="segment-main">
+                        <span class="segment-text">
+                            "He ran, but that would mean-NOOOoooooooo!!!"
+                        </span>
+                        <div class="segment-editor">
+                            <label>
+                                "Spoken text"
+                                <textarea>"He ran, but that would mean... No!"</textarea>
+                            </label>
+                            <label>
+                                "Voice"
+                                <select>
+                                    <option>"Current voice (en-US-Jenny)"</option>
+                                </select>
+                            </label>
+                            <div class="inline-form">
+                                <button class="btn btn-primary btn-sm">"Add to batch"</button>
+                                <button class="btn btn-ghost btn-sm">"Cancel"</button>
+                            </div>
+                        </div>
+                    </div>
+                    <span class="review-controls">
+                        <button class="btn btn-ghost btn-icon btn-sm" aria-label="Edit segment 22">
+                            <Icon glyph=Glyph::Edit size=IconSize::Sm />
                         </button>
                     </span>
                 </li>

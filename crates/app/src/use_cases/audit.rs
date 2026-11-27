@@ -8,16 +8,18 @@ use domain::{
     analysis::Analysis,
     finalized_audio::FinalizedAudio,
     ids::{BookId, ClipRef, SegmentId, TranscriptId},
+    publication::LibraryEntry,
     review::{Review, ReviewError, ReviewStatus},
     transcript::Transcript,
 };
 
 use crate::ports::{
+    library::{LibraryPublisher, LibraryPublisherError},
     media::{ClipStore, ClipStoreError},
     persistence::{
         AnalysisRepository, AnalysisRepositoryError, FinalizedAudioRepository,
-        FinalizedAudioRepositoryError, ReviewRepository, ReviewRepositoryError,
-        TranscriptRepository, TranscriptRepositoryError,
+        FinalizedAudioRepositoryError, LibraryEntryRepository, LibraryEntryRepositoryError,
+        ReviewRepository, ReviewRepositoryError, TranscriptRepository, TranscriptRepositoryError,
     },
 };
 
@@ -42,6 +44,7 @@ impl<R: TranscriptRepository> GetTranscript<R> {
     /// # Examples
     ///
     /// ```
+    /// use domain::markup::Marks;
     /// use domain::duration::Millis;
     /// use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
     /// use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript};
@@ -59,6 +62,8 @@ impl<R: TranscriptRepository> GetTranscript<R> {
     ///     chapter: ChapterIdx::new(0),
     ///     speaker: SpeakerRef::Narrator,
     ///     text: "Hello, world!".to_owned(),
+    ///     marks: Marks::none(),
+    ///     spoken: None,
     ///     render: Rendered {
     ///         voice: VoiceId::parse("en-US-Jenny")?,
     ///         utterance: Utterance::plain("Hello, world!"),
@@ -111,6 +116,7 @@ impl<R: TranscriptRepository> ListTranscriptsForBook<R> {
     /// # Examples
     ///
     /// ```
+    /// use domain::markup::Marks;
     /// use domain::duration::Millis;
     /// use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
     /// use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript};
@@ -126,6 +132,8 @@ impl<R: TranscriptRepository> ListTranscriptsForBook<R> {
     ///     chapter: ChapterIdx::new(0),
     ///     speaker: SpeakerRef::Narrator,
     ///     text: "Hello, world!".to_owned(),
+    ///     marks: Marks::none(),
+    ///     spoken: None,
     ///     render: Rendered {
     ///         voice: VoiceId::parse("en-US-Jenny")?,
     ///         utterance: Utterance::plain("Hello, world!"),
@@ -223,6 +231,7 @@ impl<R: AnalysisRepository> GetAnalysis<R> {
     /// # Examples
     ///
     /// ```
+    /// use domain::markup::Marks;
     /// use domain::analysis::{Analysis, Finding, IssueKind, SegmentAnalysis};
     /// use domain::duration::Millis;
     /// use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
@@ -239,6 +248,8 @@ impl<R: AnalysisRepository> GetAnalysis<R> {
     ///     chapter: ChapterIdx::new(0),
     ///     speaker: SpeakerRef::Narrator,
     ///     text: "Hello, world!".to_owned(),
+    ///     marks: Marks::none(),
+    ///     spoken: None,
     ///     render: Rendered {
     ///         voice: VoiceId::parse("en-US-Jenny")?,
     ///         utterance: Utterance::plain("Hello, world!"),
@@ -297,6 +308,7 @@ impl<R: FinalizedAudioRepository> GetFinalizedAudio<R> {
     /// # Examples
     ///
     /// ```
+    /// use domain::markup::Marks;
     /// use domain::duration::Millis;
     /// use domain::finalized_audio::FinalizedAudio;
     /// use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
@@ -313,6 +325,8 @@ impl<R: FinalizedAudioRepository> GetFinalizedAudio<R> {
     ///     chapter: ChapterIdx::new(0),
     ///     speaker: SpeakerRef::Narrator,
     ///     text: "Hello, world!".to_owned(),
+    ///     marks: Marks::none(),
+    ///     spoken: None,
     ///     render: Rendered {
     ///         voice: VoiceId::parse("en-US-Jenny")?,
     ///         utterance: Utterance::plain("Hello, world!"),
@@ -345,6 +359,191 @@ impl<R: FinalizedAudioRepository> GetFinalizedAudio<R> {
     }
 }
 
+/// Returns a book's [`LibraryEntry`]: which of its transcripts, if any, is
+/// in the audiobook library.
+pub struct GetLibraryEntry<R> {
+    repo: R,
+}
+
+impl<R: LibraryEntryRepository> GetLibraryEntry<R> {
+    /// Creates the use case over `repo`.
+    pub const fn new(repo: R) -> Self {
+        Self { repo }
+    }
+
+    /// Returns the entry for `book`, or `None` if none of its transcripts
+    /// is in the library.
+    ///
+    /// # Errors
+    /// [`LibraryEntryRepositoryError`] if the backing store fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::ids::{BookId, TranscriptId};
+    /// use domain::publication::LibraryEntry;
+    /// use uuid::Uuid;
+    /// use app::testing::InMemoryLibraryEntryRepository;
+    /// use app::use_cases::audit::GetLibraryEntry;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let book = BookId::from_uuid(Uuid::nil());
+    /// let transcript = TranscriptId::from_uuid(Uuid::nil());
+    /// let repo = InMemoryLibraryEntryRepository::default();
+    /// assert!(GetLibraryEntry::new(&repo).run(book).await?.is_none());
+    ///
+    /// repo.seed(LibraryEntry::new(book, transcript, "/library/book-1.m4b")?);
+    /// let found = GetLibraryEntry::new(&repo).run(book).await?.unwrap();
+    /// assert!(found.holds(transcript));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn run(
+        &self,
+        book: BookId,
+    ) -> Result<Option<LibraryEntry>, LibraryEntryRepositoryError> {
+        self.repo.get(book).await
+    }
+}
+
+/// Errors returned by [`LocateFinalizedAudio::run`].
+#[derive(Debug, thiserror::Error)]
+pub enum LocateFinalizedAudioError {
+    /// The audio is in the library but no library is configured.
+    #[error(
+        "the audio of transcript {0} is in the audiobook library, and no library is configured"
+    )]
+    NoLibraryConfigured(TranscriptId),
+    /// The transcript repository failed.
+    #[error(transparent)]
+    Transcripts(#[from] TranscriptRepositoryError),
+    /// The finalized audio repository failed.
+    #[error(transparent)]
+    Audio(#[from] FinalizedAudioRepositoryError),
+    /// The library entry repository failed.
+    #[error(transparent)]
+    Entries(#[from] LibraryEntryRepositoryError),
+    /// The library publisher failed.
+    #[error(transparent)]
+    Publisher(#[from] LibraryPublisherError),
+}
+
+/// Finds a readable file for a transcript's finished audio, wherever it
+/// lives: the local m4b, or the library's copy.
+pub struct LocateFinalizedAudio<T, F, E, P> {
+    transcripts: T,
+    audio: F,
+    entries: E,
+    publisher: Option<P>,
+}
+
+impl<T, F, E, P> LocateFinalizedAudio<T, F, E, P>
+where
+    T: TranscriptRepository,
+    F: FinalizedAudioRepository,
+    E: LibraryEntryRepository,
+    P: LibraryPublisher,
+{
+    /// Creates the use case over its repositories and, if one is
+    /// configured, the library `publisher`.
+    pub const fn new(transcripts: T, audio: F, entries: E, publisher: Option<P>) -> Self {
+        Self {
+            transcripts,
+            audio,
+            entries,
+            publisher,
+        }
+    }
+
+    /// Returns a handle this machine can read as a file for `transcript`'s
+    /// finished audio, wherever it lives: the local m4b, or the library's
+    /// copy through [`LibraryPublisher::download`]. `None` if the transcript
+    /// has no finished audio.
+    ///
+    /// # Errors
+    /// See [`LocateFinalizedAudioError`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::markup::Marks;
+    /// use domain::duration::Millis;
+    /// use domain::finalized_audio::FinalizedAudio;
+    /// use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
+    /// use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript};
+    /// use domain::utterances::Utterance;
+    /// use uuid::Uuid;
+    /// use app::testing::{
+    ///     FakeLibraryPublisher, InMemoryFinalizedAudioRepository, InMemoryLibraryEntryRepository,
+    ///     InMemoryTranscriptRepository,
+    /// };
+    /// use app::use_cases::audit::LocateFinalizedAudio;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let segment = Segment {
+    ///     id: SegmentId::new(0),
+    ///     chapter: ChapterIdx::new(0),
+    ///     speaker: SpeakerRef::Narrator,
+    ///     text: "Hello, world!".to_owned(),
+    ///     marks: Marks::none(),
+    ///     spoken: None,
+    ///     render: Rendered {
+    ///         voice: VoiceId::parse("en-US-Jenny")?,
+    ///         utterance: Utterance::plain("Hello, world!"),
+    ///         clip: ClipRef::from_uuid(Uuid::nil()),
+    ///         duration: Millis::new(1000),
+    ///     },
+    /// };
+    /// let transcript_id = TranscriptId::from_uuid(Uuid::nil());
+    /// let transcript = Transcript::new(
+    ///     transcript_id,
+    ///     BookId::from_uuid(Uuid::nil()),
+    ///     EngineId::parse("azure-tts")?,
+    ///     vec![],
+    ///     vec![segment],
+    /// )?;
+    /// let transcripts = InMemoryTranscriptRepository::default();
+    /// transcripts.seed(transcript.clone());
+    /// let audio = InMemoryFinalizedAudioRepository::default();
+    /// audio.seed(FinalizedAudio::new(&transcript, "/out/book-1.m4b")?);
+    /// let entries = InMemoryLibraryEntryRepository::default();
+    ///
+    /// // Not in the library: the local file.
+    /// let locate = LocateFinalizedAudio::new(&transcripts, &audio, &entries, None::<&FakeLibraryPublisher>);
+    /// assert_eq!(locate.run(transcript_id).await?.as_deref(), Some("/out/book-1.m4b"));
+    ///
+    /// // No finished audio at all.
+    /// let other = TranscriptId::from_uuid(Uuid::from_u128(5));
+    /// assert_eq!(locate.run(other).await?, None);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn run(
+        &self,
+        transcript: TranscriptId,
+    ) -> Result<Option<String>, LocateFinalizedAudioError> {
+        let Some(audio) = self.audio.get(transcript).await? else {
+            return Ok(None);
+        };
+        let entry = match self.transcripts.get(transcript).await? {
+            Some(t) => self.entries.get(t.book()).await?,
+            None => None,
+        };
+        match entry.filter(|e| e.holds(transcript)) {
+            None => Ok(Some(audio.path().to_owned())),
+            Some(e) => {
+                let publisher = self
+                    .publisher
+                    .as_ref()
+                    .ok_or(LocateFinalizedAudioError::NoLibraryConfigured(transcript))?;
+                Ok(Some(publisher.download(e.handle()).await?))
+            }
+        }
+    }
+}
+
 /// Returns a transcript's [`Review`] (human triage state), if anything has
 /// been reviewed yet.
 pub struct GetReviewStatus<R> {
@@ -366,6 +565,7 @@ impl<R: ReviewRepository> GetReviewStatus<R> {
     /// # Examples
     ///
     /// ```
+    /// use domain::markup::Marks;
     /// use domain::duration::Millis;
     /// use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
     /// use domain::review::{Review, ReviewStatus};
@@ -383,6 +583,8 @@ impl<R: ReviewRepository> GetReviewStatus<R> {
     ///     chapter: ChapterIdx::new(0),
     ///     speaker: SpeakerRef::Narrator,
     ///     text: "Hello, world!".to_owned(),
+    ///     marks: Marks::none(),
+    ///     spoken: None,
     ///     render: Rendered {
     ///         voice: VoiceId::parse("en-US-Jenny")?,
     ///         utterance: Utterance::plain("Hello, world!"),
@@ -461,6 +663,7 @@ impl<T: TranscriptRepository, R: ReviewRepository> SetReviewStatus<T, R> {
     /// # Examples
     ///
     /// ```
+    /// use domain::markup::Marks;
     /// use domain::duration::Millis;
     /// use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
     /// use domain::review::ReviewStatus;
@@ -478,6 +681,8 @@ impl<T: TranscriptRepository, R: ReviewRepository> SetReviewStatus<T, R> {
     ///     chapter: ChapterIdx::new(0),
     ///     speaker: SpeakerRef::Narrator,
     ///     text: "Hello, world!".to_owned(),
+    ///     marks: Marks::none(),
+    ///     spoken: None,
     ///     render: Rendered {
     ///         voice: VoiceId::parse("en-US-Jenny")?,
     ///         utterance: Utterance::plain("Hello, world!"),
@@ -547,41 +752,50 @@ pub enum DeleteTranscriptError {
     /// The transcript repository failed.
     #[error(transparent)]
     Transcripts(#[from] TranscriptRepositoryError),
+    /// The library entry repository failed.
+    #[error(transparent)]
+    Entries(#[from] LibraryEntryRepositoryError),
 }
 
 /// Deletes a generated [`Transcript`] — one "Cast & generate audiobook"
 /// attempt — along with its [`Analysis`], [`Review`], and
-/// [`FinalizedAudio`], if any exist. Rendered clips are left on disk;
-/// nothing here touches `ClipStore` (see `docs/architecture.md`'s
-/// Decisions on content-addressed clips making history nearly free).
-pub struct DeleteTranscript<T, A, F, R> {
+/// [`FinalizedAudio`], if any exist, and its book's [`LibraryEntry`] if that
+/// entry is this transcript's. Rendered clips are left on disk; nothing here
+/// touches `ClipStore` (see `docs/architecture.md`'s Decisions on
+/// content-addressed clips making history nearly free). The library's copy
+/// of the audio is left where it is too, like the m4b and clips.
+pub struct DeleteTranscript<T, A, F, R, E> {
     transcripts: T,
     analyses: A,
     finalized: F,
     reviews: R,
+    entries: E,
 }
 
-impl<T, A, F, R> DeleteTranscript<T, A, F, R>
+impl<T, A, F, R, E> DeleteTranscript<T, A, F, R, E>
 where
     T: TranscriptRepository,
     A: AnalysisRepository,
     F: FinalizedAudioRepository,
     R: ReviewRepository,
+    E: LibraryEntryRepository,
 {
     /// Creates the use case over every repository a transcript's deletion
     /// cascades to.
-    pub const fn new(transcripts: T, analyses: A, finalized: F, reviews: R) -> Self {
+    pub const fn new(transcripts: T, analyses: A, finalized: F, reviews: R, entries: E) -> Self {
         Self {
             transcripts,
             analyses,
             finalized,
             reviews,
+            entries,
         }
     }
 
     /// Deletes `transcript`'s analysis, review, and finalized audio (each
-    /// already a no-op if absent), then the transcript itself. A no-op
-    /// overall if `transcript` doesn't exist.
+    /// already a no-op if absent), its book's library entry if it holds this
+    /// transcript, then the transcript itself. A no-op overall if
+    /// `transcript` doesn't exist.
     ///
     /// # Errors
     /// See [`DeleteTranscriptError`].
@@ -589,6 +803,7 @@ where
     /// # Examples
     ///
     /// ```
+    /// use domain::markup::Marks;
     /// use domain::duration::Millis;
     /// use domain::finalized_audio::FinalizedAudio;
     /// use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
@@ -596,11 +811,12 @@ where
     /// use domain::utterances::Utterance;
     /// use uuid::Uuid;
     /// use app::ports::persistence::{
-    ///     AnalysisRepository, FinalizedAudioRepository, ReviewRepository, TranscriptRepository,
+    ///     AnalysisRepository, FinalizedAudioRepository, LibraryEntryRepository, ReviewRepository,
+    ///     TranscriptRepository,
     /// };
     /// use app::testing::{
-    ///     InMemoryAnalysisRepository, InMemoryFinalizedAudioRepository, InMemoryReviewRepository,
-    ///     InMemoryTranscriptRepository,
+    ///     InMemoryAnalysisRepository, InMemoryFinalizedAudioRepository,
+    ///     InMemoryLibraryEntryRepository, InMemoryReviewRepository, InMemoryTranscriptRepository,
     /// };
     /// use app::use_cases::audit::DeleteTranscript;
     ///
@@ -611,6 +827,8 @@ where
     ///     chapter: ChapterIdx::new(0),
     ///     speaker: SpeakerRef::Narrator,
     ///     text: "Hello, world!".to_owned(),
+    ///     marks: Marks::none(),
+    ///     spoken: None,
     ///     render: Rendered {
     ///         voice: VoiceId::parse("en-US-Jenny")?,
     ///         utterance: Utterance::plain("Hello, world!"),
@@ -634,18 +852,34 @@ where
     /// let finalized = InMemoryFinalizedAudioRepository::default();
     /// finalized.save(&FinalizedAudio::new(&transcript, "/library/book-1.m4b")?).await?;
     /// let reviews = InMemoryReviewRepository::default();
+    /// let entries = InMemoryLibraryEntryRepository::default();
+    /// entries.seed(domain::publication::LibraryEntry::new(
+    ///     transcript.book(),
+    ///     transcript_id,
+    ///     "/library/book-1.m4b",
+    /// )?);
     ///
-    /// DeleteTranscript::new(&transcripts, &analyses, &finalized, &reviews)
+    /// DeleteTranscript::new(&transcripts, &analyses, &finalized, &reviews, &entries)
     ///     .run(transcript_id)
     ///     .await?;
     ///
     /// assert!(transcripts.get(transcript_id).await?.is_none());
     /// assert!(analyses.get(transcript_id).await?.is_none());
     /// assert!(finalized.get(transcript_id).await?.is_none());
+    /// assert!(entries.get(transcript.book()).await?.is_none());
     /// # Ok(())
     /// # }
     /// ```
     pub async fn run(&self, transcript: TranscriptId) -> Result<(), DeleteTranscriptError> {
+        if let Some(t) = self.transcripts.get(transcript).await?
+            && self
+                .entries
+                .get(t.book())
+                .await?
+                .is_some_and(|e| e.holds(transcript))
+        {
+            self.entries.delete(t.book()).await?;
+        }
         self.analyses.delete(transcript).await?;
         self.reviews.delete(transcript).await?;
         self.finalized.delete(transcript).await?;
@@ -658,18 +892,129 @@ where
 mod tests {
     use domain::{
         duration::Millis,
+        finalized_audio::FinalizedAudio,
         ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId},
+        publication::LibraryEntry,
         review::{ReviewError, ReviewStatus},
         transcript::{Rendered, Segment, SpeakerRef, Transcript},
         utterances::Utterance,
     };
     use uuid::Uuid;
 
-    use super::{SetReviewStatus, SetReviewStatusError};
-    use crate::{
-        ports::persistence::ReviewRepository,
-        testing::{InMemoryReviewRepository, InMemoryTranscriptRepository},
+    use super::{
+        DeleteTranscript, LocateFinalizedAudio, LocateFinalizedAudioError, SetReviewStatus,
+        SetReviewStatusError,
     };
+    use crate::{
+        ports::persistence::{LibraryEntryRepository, ReviewRepository},
+        testing::{
+            FakeLibraryPublisher, InMemoryAnalysisRepository, InMemoryFinalizedAudioRepository,
+            InMemoryLibraryEntryRepository, InMemoryReviewRepository, InMemoryTranscriptRepository,
+        },
+    };
+
+    /// Two finalized transcripts of the same book (ids 1 and 2).
+    struct Pair {
+        transcripts: InMemoryTranscriptRepository,
+        audio: InMemoryFinalizedAudioRepository,
+        entries: InMemoryLibraryEntryRepository,
+        a: TranscriptId,
+        b: TranscriptId,
+    }
+
+    fn pair() -> Pair {
+        let transcripts = InMemoryTranscriptRepository::default();
+        let audio = InMemoryFinalizedAudioRepository::default();
+        let a = TranscriptId::from_uuid(Uuid::from_u128(1));
+        let b = TranscriptId::from_uuid(Uuid::from_u128(2));
+        for (id, path) in [(a, "a.m4b"), (b, "b.m4b")] {
+            let t = transcript_with_one_segment(id);
+            audio.seed(FinalizedAudio::new(&t, path).unwrap());
+            transcripts.seed(t);
+        }
+        Pair {
+            transcripts,
+            audio,
+            entries: InMemoryLibraryEntryRepository::default(),
+            a,
+            b,
+        }
+    }
+
+    fn book() -> BookId {
+        BookId::from_uuid(Uuid::nil())
+    }
+
+    #[tokio::test]
+    async fn locate_in_the_library_goes_through_the_publisher() {
+        let p = pair();
+        p.entries
+            .seed(LibraryEntry::new(book(), p.a, "lib://a").unwrap());
+        let publisher = FakeLibraryPublisher::default();
+
+        let found =
+            LocateFinalizedAudio::new(&p.transcripts, &p.audio, &p.entries, Some(&publisher))
+                .run(p.a)
+                .await
+                .unwrap();
+
+        assert_eq!(found.as_deref(), Some("fetched:lib://a"));
+    }
+
+    #[tokio::test]
+    async fn locate_in_the_library_without_a_library_configured() {
+        let p = pair();
+        p.entries
+            .seed(LibraryEntry::new(book(), p.a, "lib://a").unwrap());
+
+        let err = LocateFinalizedAudio::new(
+            &p.transcripts,
+            &p.audio,
+            &p.entries,
+            None::<&FakeLibraryPublisher>,
+        )
+        .run(p.a)
+        .await
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            LocateFinalizedAudioError::NoLibraryConfigured(id) if id == p.a
+        ));
+    }
+
+    #[tokio::test]
+    async fn locate_when_another_transcript_is_in_the_library_is_local() {
+        let p = pair();
+        p.entries
+            .seed(LibraryEntry::new(book(), p.a, "lib://a").unwrap());
+        let publisher = FakeLibraryPublisher::default();
+
+        let found =
+            LocateFinalizedAudio::new(&p.transcripts, &p.audio, &p.entries, Some(&publisher))
+                .run(p.b)
+                .await
+                .unwrap();
+
+        assert_eq!(found.as_deref(), Some("b.m4b"));
+    }
+
+    #[tokio::test]
+    async fn deleting_a_transcript_keeps_an_entry_held_by_another() {
+        let p = pair();
+        p.entries
+            .seed(LibraryEntry::new(book(), p.a, "lib://a").unwrap());
+        let analyses = InMemoryAnalysisRepository::default();
+        let reviews = InMemoryReviewRepository::default();
+
+        DeleteTranscript::new(&p.transcripts, &analyses, &p.audio, &reviews, &p.entries)
+            .run(p.b)
+            .await
+            .unwrap();
+
+        let entry = p.entries.get(book()).await.unwrap().unwrap();
+        assert!(entry.holds(p.a));
+    }
 
     fn transcript_with_one_segment(id: TranscriptId) -> Transcript {
         let segment = Segment {
@@ -677,6 +1022,8 @@ mod tests {
             chapter: ChapterIdx::new(0),
             speaker: SpeakerRef::Narrator,
             text: "Hello, world!".to_owned(),
+            marks: domain::markup::Marks::none(),
+            spoken: None,
             render: Rendered {
                 voice: VoiceId::parse("en-US-Jenny").unwrap(),
                 utterance: Utterance::plain("Hello, world!"),

@@ -10,6 +10,8 @@ use domain::{
     generation::GenerateParams,
     ids::{BookId, EngineId, JobId, TranscriptId, VoiceId},
     job::Job,
+    publication::PublishParams,
+    regeneration::RegenerateParams,
 };
 
 use crate::ports::extraction::ExtractionSource;
@@ -19,9 +21,27 @@ use crate::ports::extraction::ExtractionSource;
 #[error("job repository error: {0}")]
 pub struct JobRepositoryError(#[source] pub Box<dyn std::error::Error + Send + Sync>);
 
+/// A stored job plus when the store recorded it. Times are milliseconds since
+/// the Unix epoch, set by the repository, not by the job: `created` when the
+/// job was first saved, `finished` when it was first saved in a finished state
+/// (`Succeeded`, `Failed`, `Cancelled`). Both are `None` for jobs saved before
+/// times were recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRecord {
+    /// The job itself.
+    pub job: Job,
+    /// When the job was first saved.
+    pub created_ms: Option<u64>,
+    /// When the job was first saved in a finished state.
+    pub finished_ms: Option<u64>,
+}
+
 /// Persists and retrieves [`Job`]s.
 pub trait JobRepository {
-    /// Creates or updates `job`, keyed by [`Job::id`].
+    /// Creates or updates `job`, keyed by [`Job::id`]. The repository stamps
+    /// the time: `created` on the first save of an id, `finished` on the first
+    /// save in a finished state (`Succeeded`, `Failed`, `Cancelled`); neither
+    /// is ever changed afterwards.
     ///
     /// # Errors
     /// [`JobRepositoryError`] if the backing store fails.
@@ -36,11 +56,18 @@ pub trait JobRepository {
         id: JobId,
     ) -> impl Future<Output = Result<Option<Job>, JobRepositoryError>> + Send;
 
-    /// Returns every known job.
+    /// Returns every known job with its recorded times, in no particular
+    /// order.
     ///
     /// # Errors
     /// [`JobRepositoryError`] if the backing store fails.
-    fn list(&self) -> impl Future<Output = Result<Vec<Job>, JobRepositoryError>> + Send;
+    fn list(&self) -> impl Future<Output = Result<Vec<JobRecord>, JobRepositoryError>> + Send;
+
+    /// Deletes the job with `id`. Deleting a missing job succeeds.
+    ///
+    /// # Errors
+    /// [`JobRepositoryError`] if the backing store fails.
+    fn delete(&self, id: JobId) -> impl Future<Output = Result<(), JobRepositoryError>> + Send;
 }
 
 impl<T: JobRepository + Sync> JobRepository for &T {
@@ -55,8 +82,12 @@ impl<T: JobRepository + Sync> JobRepository for &T {
         (**self).get(id)
     }
 
-    fn list(&self) -> impl Future<Output = Result<Vec<Job>, JobRepositoryError>> + Send {
+    fn list(&self) -> impl Future<Output = Result<Vec<JobRecord>, JobRepositoryError>> + Send {
         (**self).list()
+    }
+
+    fn delete(&self, id: JobId) -> impl Future<Output = Result<(), JobRepositoryError>> + Send {
+        (**self).delete(id)
     }
 }
 
@@ -69,8 +100,8 @@ pub struct JobQueueError(#[source] pub Box<dyn std::error::Error + Send + Sync>)
 ///
 /// One `enqueue_*` method per job kind, each taking that kind's own
 /// parameter type (`enqueue_extract_book`, `enqueue_extract_speakers`,
-/// `enqueue_generate_audiobook`, `enqueue_analyze_segments` so far; later
-/// rounds add more) rather than
+/// `enqueue_generate_audiobook`, `enqueue_analyze_segments`,
+/// `enqueue_regenerate_segments`, `enqueue_publish_audiobook` so far; later rounds add more) rather than
 /// one generic method over a shared payload type. Per
 /// `docs/architecture.md`'s one-process decision, the worker that dequeues
 /// this runs in the same process — there's no serialization boundary to
@@ -154,6 +185,30 @@ pub trait JobQueue {
         voice: VoiceId,
     ) -> impl Future<Output = Result<(), JobQueueError>> + Send;
 
+    /// Enqueues a `RegenerateSegments` job's parameters for the worker to
+    /// pick up. Carries the raw [`RegenerateParams`]; the worker re-plans
+    /// against the live transcript when it runs.
+    ///
+    /// # Errors
+    /// [`JobQueueError`] if the queue fails.
+    fn enqueue_regenerate_segments(
+        &self,
+        job: JobId,
+        params: RegenerateParams,
+    ) -> impl Future<Output = Result<(), JobQueueError>> + Send;
+
+    /// Enqueues a `PublishAudiobook` job's parameters for the worker to
+    /// pick up. Carries the raw [`PublishParams`]; the worker re-plans
+    /// against live state when it runs.
+    ///
+    /// # Errors
+    /// [`JobQueueError`] if the queue fails.
+    fn enqueue_publish_audiobook(
+        &self,
+        job: JobId,
+        params: PublishParams,
+    ) -> impl Future<Output = Result<(), JobQueueError>> + Send;
+
     /// Requests that `id`'s work stop, if it's queued or running. A no-op if
     /// the queue has nothing for `id` (e.g. it already finished).
     ///
@@ -210,6 +265,22 @@ impl<T: JobQueue + Sync> JobQueue for &T {
         voice: VoiceId,
     ) -> impl Future<Output = Result<(), JobQueueError>> + Send {
         (**self).enqueue_generate_sample(job, engine, voice)
+    }
+
+    fn enqueue_regenerate_segments(
+        &self,
+        job: JobId,
+        params: RegenerateParams,
+    ) -> impl Future<Output = Result<(), JobQueueError>> + Send {
+        (**self).enqueue_regenerate_segments(job, params)
+    }
+
+    fn enqueue_publish_audiobook(
+        &self,
+        job: JobId,
+        params: PublishParams,
+    ) -> impl Future<Output = Result<(), JobQueueError>> + Send {
+        (**self).enqueue_publish_audiobook(job, params)
     }
 
     fn cancel(&self, id: JobId) -> impl Future<Output = Result<(), JobQueueError>> + Send {

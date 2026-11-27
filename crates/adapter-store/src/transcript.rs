@@ -1,6 +1,11 @@
 //! `TranscriptRepository` backed by `SQLite`.
+//!
+//! Beside each transcript's JSON the table keeps its book, revision and
+//! finalized flag ([`SUMMARY_COLUMNS`]), written on every save. Finding a
+//! book's transcripts and listing summaries read those columns; neither
+//! parses a segment of a transcript it isn't returning.
 
-use app::ports::persistence::{TranscriptRepository, TranscriptRepositoryError};
+use app::ports::persistence::{TranscriptRepository, TranscriptRepositoryError, TranscriptSummary};
 use domain::duration::Millis;
 use domain::ids::{
     BookId, ChapterIdx, ClipRef, DictId, EngineId, SegmentId, SpeakerId, TranscriptId, VoiceId,
@@ -8,12 +13,54 @@ use domain::ids::{
 use domain::pronunciation::Ipa;
 use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript};
 use domain::utterances::{IpaSpan, Utterance};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::store::SqliteStore;
+use crate::markup::{self, MarkRow};
+use crate::store::{SqliteStore, StoreError};
 
 const TABLE: &str = "transcripts";
+
+/// The summary columns, as (`name`, SQL type). Null in a row saved before
+/// they existed, until [`backfill`] fills it.
+pub(crate) const SUMMARY_COLUMNS: &[(&str, &str)] = &[
+    ("book", "TEXT"),
+    ("revision", "INTEGER"),
+    ("finalized", "INTEGER"),
+];
+
+/// `SQLite` integers are signed 64-bit; a revision never gets near that.
+fn revision_column(revision: u64) -> i64 {
+    i64::try_from(revision).unwrap_or(i64::MAX)
+}
+
+/// Fills the summary columns of every transcript saved before they existed.
+/// Scans each such row's JSON once (without building its segments);
+/// afterwards it finds nothing to do.
+pub(crate) fn backfill(conn: &Connection) -> Result<(), StoreError> {
+    let ids: Vec<String> = conn
+        .prepare("SELECT id FROM transcripts WHERE book IS NULL")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    for id in ids {
+        let json: String =
+            conn.query_row("SELECT data FROM transcripts WHERE id = ?1", [&id], |row| {
+                row.get(0)
+            })?;
+        let head: TranscriptHeadRow = serde_json::from_str(&json)?;
+        conn.execute(
+            "UPDATE transcripts SET book = ?2, revision = ?3, finalized = ?4 WHERE id = ?1",
+            params![
+                id,
+                head.book,
+                revision_column(head.revision),
+                head.finalized
+            ],
+        )?;
+    }
+    Ok(())
+}
 
 fn err<E: std::error::Error + Send + Sync + 'static>(e: E) -> TranscriptRepositoryError {
     TranscriptRepositoryError(Box::new(e))
@@ -123,6 +170,12 @@ struct SegmentRow {
     chapter: u32,
     speaker: SpeakerRefRow,
     text: String,
+    /// Absent from rows saved before formatting was recorded.
+    #[serde(default)]
+    marks: Vec<MarkRow>,
+    /// Absent from rows saved before spoken overrides existed.
+    #[serde(default)]
+    spoken: Option<String>,
     render: RenderedRow,
 }
 
@@ -133,6 +186,8 @@ impl From<&Segment> for SegmentRow {
             chapter: segment.chapter.get(),
             speaker: SpeakerRefRow::from(&segment.speaker),
             text: segment.text.clone(),
+            marks: markup::rows(&segment.marks),
+            spoken: segment.spoken.clone(),
             render: RenderedRow::from(&segment.render),
         }
     }
@@ -144,6 +199,8 @@ fn rebuild_segment(row: SegmentRow) -> Result<Segment, TranscriptRepositoryError
         chapter: ChapterIdx::new(row.chapter),
         speaker: rebuild_speaker_ref(row.speaker)?,
         text: row.text,
+        marks: markup::rebuild(row.marks).map_err(err)?,
+        spoken: row.spoken,
         render: rebuild_rendered(row.render)?,
     })
 }
@@ -156,6 +213,10 @@ struct TranscriptRow {
     dicts: Vec<String>,
     segments: Vec<SegmentRow>,
     revision: u64,
+    /// Absent from rows saved before finalizing released clips, which were
+    /// all still editable.
+    #[serde(default)]
+    finalized: bool,
 }
 
 impl From<&Transcript> for TranscriptRow {
@@ -167,6 +228,7 @@ impl From<&Transcript> for TranscriptRow {
             dicts: transcript.dicts().iter().map(ToString::to_string).collect(),
             segments: transcript.segments().iter().map(SegmentRow::from).collect(),
             revision: transcript.revision(),
+            finalized: transcript.is_finalized(),
         }
     }
 }
@@ -185,15 +247,61 @@ fn rebuild(row: TranscriptRow) -> Result<Transcript, TranscriptRepositoryError> 
         .into_iter()
         .map(rebuild_segment)
         .collect::<Result<Vec<_>, _>>()?;
-    Transcript::from_stored(id, book, engine, dicts, segments, row.revision).map_err(err)
+    let mut transcript =
+        Transcript::from_stored(id, book, engine, dicts, segments, row.revision).map_err(err)?;
+    if row.finalized {
+        transcript.mark_finalized();
+    }
+    Ok(transcript)
+}
+
+/// The header of a transcript's JSON, read without its segments (serde
+/// skips the fields this doesn't name). Only [`backfill`] reads a row this
+/// way; everything else uses the summary columns.
+#[derive(Deserialize)]
+struct TranscriptHeadRow {
+    book: String,
+    revision: u64,
+    #[serde(default)]
+    finalized: bool,
+}
+
+/// The summary columns of one row: `id`, `book`, `revision`, `finalized`.
+pub(crate) type SummaryColumns = (String, String, i64, bool);
+
+/// Builds a [`TranscriptSummary`] from a row's summary columns.
+pub(crate) fn summary_from_columns(
+    (id, book, revision, finalized): SummaryColumns,
+) -> Result<TranscriptSummary, StoreError> {
+    let row = |e: uuid::Error| StoreError::Row(Box::new(e));
+    Ok(TranscriptSummary {
+        id: TranscriptId::from_uuid(Uuid::parse_str(&id).map_err(row)?),
+        book: BookId::from_uuid(Uuid::parse_str(&book).map_err(row)?),
+        revision: u64::try_from(revision).unwrap_or_default(),
+        finalized,
+    })
 }
 
 impl TranscriptRepository for SqliteStore {
     async fn save(&self, transcript: &Transcript) -> Result<(), TranscriptRepositoryError> {
-        let row = TranscriptRow::from(transcript);
-        self.save_row(TABLE, transcript.id().to_string(), &row)
-            .await
-            .map_err(err)
+        let json = serde_json::to_string(&TranscriptRow::from(transcript)).map_err(err)?;
+        let id = transcript.id().to_string();
+        let book = transcript.book().to_string();
+        let revision = revision_column(transcript.revision());
+        let finalized = transcript.is_finalized();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO transcripts (id, data, book, revision, finalized) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                     data = excluded.data, book = excluded.book, \
+                     revision = excluded.revision, finalized = excluded.finalized",
+                params![id, json, book, revision, finalized],
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(err)
     }
 
     async fn get(&self, id: TranscriptId) -> Result<Option<Transcript>, TranscriptRepositoryError> {
@@ -205,15 +313,56 @@ impl TranscriptRepository for SqliteStore {
         &self,
         book: BookId,
     ) -> Result<Vec<Transcript>, TranscriptRepositoryError> {
-        let book_str = book.to_string();
-        let rows: Vec<TranscriptRow> = self.list_rows(TABLE).await.map_err(err)?;
-        rows.into_iter()
-            .filter(|row| row.book == book_str)
-            .map(rebuild)
+        let book = book.to_string();
+        let rows: Vec<String> = self
+            .with_conn(move |conn| {
+                let mut stmt = conn.prepare("SELECT data FROM transcripts WHERE book = ?1")?;
+                let rows = stmt
+                    .query_map([book], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .map_err(err)?;
+        rows.iter()
+            .map(|json| rebuild(serde_json::from_str(json).map_err(err)?))
             .collect()
+    }
+
+    async fn list_summaries(&self) -> Result<Vec<TranscriptSummary>, TranscriptRepositoryError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT id, book, revision, finalized FROM transcripts")?;
+            let rows: Vec<SummaryColumns> = stmt
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            rows.into_iter().map(summary_from_columns).collect()
+        })
+        .await
+        .map_err(err)
     }
 
     async fn delete(&self, id: TranscriptId) -> Result<(), TranscriptRepositoryError> {
         self.delete_row(TABLE, id.to_string()).await.map_err(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_row_without_spoken_key_has_no_override() {
+        let row: SegmentRow = serde_json::from_str(
+            r#"{"id":0,"chapter":0,"speaker":"Narrator","text":"Hi.",
+                "render":{"voice":"en-US-Jenny","utterance":{"text":"Hi.","ipa_spans":[]},
+                          "clip":"00000000-0000-0000-0000-000000000000","duration_ms":1000}}"#,
+        )
+        .unwrap();
+        assert_eq!(row.spoken, None);
+        let segment = rebuild_segment(row).unwrap();
+        assert_eq!(segment.spoken, None);
+        assert_eq!(segment.text, "Hi.");
     }
 }

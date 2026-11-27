@@ -13,9 +13,10 @@
 use leptos::prelude::*;
 
 use super::badge::{Badge, Tone};
-use super::icon::Glyph;
-use crate::api::audit::{Analysis, FinalizedAudio, ReviewStatus};
+use super::icon::{Glyph, Icon, IconSize};
+use crate::api::audit::{Analysis, FinalizedAudio, LibraryState, ReviewStatus};
 use crate::api::jobs::JobStatus;
+use crate::api::library::BookStage;
 
 /// Renders a badge whose glyph is conditional.
 ///
@@ -36,14 +37,49 @@ fn badge_maybe_glyph(tone: Tone, glyph: Option<Glyph>, label: String) -> AnyView
 /// have somewhere to put it should read it off the status themselves.
 #[component]
 pub fn JobBadge(status: JobStatus) -> impl IntoView {
-    let (tone, glyph, label) = match status {
+    let (tone, glyph, label) = job_status_look(&status);
+    view! { <Badge tone=tone glyph=glyph label=label /> }
+}
+
+/// The tone, glyph, and label for a job state: the one mapping that
+/// [`JobBadge`] and the jobs page's status filter chips both read.
+#[must_use]
+pub const fn job_status_look(status: &JobStatus) -> (Tone, Glyph, &'static str) {
+    match status {
         JobStatus::Queued => (Tone::Neutral, Glyph::Clock, "Queued"),
         JobStatus::Running { .. } => (Tone::Info, Glyph::Spinner, "Running"),
         JobStatus::Succeeded => (Tone::Success, Glyph::Check, "Succeeded"),
         JobStatus::Failed { .. } => (Tone::Danger, Glyph::Close, "Failed"),
         JobStatus::Cancelled => (Tone::Neutral, Glyph::Close, "Cancelled"),
+    }
+}
+
+/// A job kind's display name. The API's `snake_case` kinds are identifiers,
+/// not words; a kind this table doesn't know yet falls back to its id with
+/// spaces and a capital, so a new kind still reads acceptably.
+#[must_use]
+pub fn job_kind_label(kind: &str) -> String {
+    let known = match kind {
+        "extract_book" => "Extract book",
+        "extract_speakers" => "Find speakers",
+        "generate_audiobook" => "Generate audiobook",
+        "generate_sample" => "Voice sample",
+        "analyze_segments" => "Analyze audio",
+        "regenerate_segments" => "Regenerate segments",
+        "clean_segments" => "Clean segments",
+        "finalize_audiobook" => "Finalize audiobook",
+        "publish_audiobook" => "Send to library",
+        _ => "",
     };
-    view! { <Badge tone=tone glyph=glyph label=label /> }
+    if !known.is_empty() {
+        return known.to_owned();
+    }
+    let spaced = kind.replace('_', " ");
+    let mut chars = spaced.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 /// A human's review decision for one segment.
@@ -110,4 +146,49 @@ pub fn FinalizedBadge(
         Some(_) => (Tone::Success, Some(Glyph::Check), "Finalized".to_string()),
     };
     badge_maybe_glyph(tone, glyph, label)
+}
+
+/// The tone, optional glyph, and label for how far a book has got: the one
+/// mapping that [`BookStageBadge`] and the books page's stage filter read.
+///
+/// "Finalized" and "In library" deliberately reuse the Finalized and Library
+/// rows' looks, so a book reads the same here as its transcript does on the
+/// audit page.
+#[must_use]
+pub const fn book_stage_look(stage: BookStage) -> (Tone, Option<Glyph>, &'static str) {
+    match stage {
+        BookStage::Extracted => (Tone::Neutral, None, "Not generated"),
+        BookStage::SpeakersFound => (Tone::Neutral, Some(Glyph::Users), "Speakers found"),
+        BookStage::Generated => (Tone::Info, Some(Glyph::Waveform), "Generated"),
+        BookStage::StaleM4b => (Tone::Warning, Some(Glyph::Warning), "Stale m4b"),
+        BookStage::Finalized => (Tone::Success, Some(Glyph::Check), "Finalized"),
+        BookStage::InLibrary => (Tone::Success, Some(Glyph::Check), "In library"),
+    }
+}
+
+/// How far a book has got through the pipeline.
+#[component]
+pub fn BookStageBadge(stage: BookStage) -> impl IntoView {
+    let (tone, glyph, label) = book_stage_look(stage);
+    badge_maybe_glyph(tone, glyph, label.to_owned())
+}
+
+/// Where a book's audio stands in the audiobook library, seen from one
+/// transcript. `NotInLibrary` renders nothing: the "Send to library"
+/// action is that state's indicator, and each state gets exactly one.
+#[component]
+pub fn LibraryBadge(library: LibraryState) -> impl IntoView {
+    match library {
+        LibraryState::NotInLibrary => ().into_any(),
+        LibraryState::InLibrary => {
+            badge_maybe_glyph(Tone::Success, Some(Glyph::Check), "In library".to_string())
+        }
+        LibraryState::OtherTranscript { transcript } => view! {
+            <a class=Tone::Info.badge_class() href=format!("/transcripts/{transcript}")>
+                <Icon glyph=Glyph::ArrowRight size=IconSize::Sm />
+                "Other version in library"
+            </a>
+        }
+        .into_any(),
+    }
 }

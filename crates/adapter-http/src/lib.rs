@@ -17,7 +17,9 @@
 //! and `GET /transcripts/{id}/audio` only ever return a `handle`/`path`
 //! string (a local filesystem path, per `domain`'s "large data by handle"
 //! decision), which isn't fetchable from a browser — a UI that wants to
-//! actually play a clip needs these instead. The router also carries a
+//! actually play a clip needs these instead. They stream the file from
+//! disk and honor `Range` requests, so a player can seek in (and a browser
+//! can resume downloading) a multi-gigabyte m4b. The router also carries a
 //! permissive CORS layer, since a browser UI is necessarily served from a
 //! different origin than this API (no auth exists anywhere in this API
 //! yet, so this isn't loosening anything that was ever tightened).
@@ -49,10 +51,17 @@ pub fn router(state: AppState) -> Router {
         .route("/uploads", post(routes::uploads::create_upload))
         .route(
             "/jobs/{id}",
-            get(routes::jobs::get_job).patch(routes::jobs::update_job),
+            get(routes::jobs::get_job)
+                .patch(routes::jobs::update_job)
+                .delete(routes::jobs::delete_job),
         )
         .route("/books", get(routes::library::list_books))
         .route("/books/{id}", get(routes::library::get_book))
+        .route("/books/{id}/chapters", get(routes::library::list_chapters))
+        .route(
+            "/books/{id}/chapters/{index}",
+            put(routes::library::rename_chapter),
+        )
         .route(
             "/books/{id}/attribution",
             get(routes::speakers::get_attribution),
@@ -76,6 +85,14 @@ pub fn router(state: AppState) -> Router {
             post(routes::library::add_book_to_series),
         )
         .route("/series/{id}/order", put(routes::library::reorder_series))
+        .route(
+            "/library/ebooks",
+            get(routes::library_ebooks::list_library_ebooks),
+        )
+        .route(
+            "/library/ebooks/{id}/imports",
+            post(routes::library_ebooks::create_library_import),
+        )
         .route(
             "/speakers",
             post(routes::speakers::create_speaker).get(routes::speakers::list_speakers),

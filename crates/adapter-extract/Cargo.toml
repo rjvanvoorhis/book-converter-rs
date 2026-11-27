@@ -11,6 +11,7 @@ domain.workspace = true
 thiserror.workspace = true
 rbook = { version = "0.7", default-features = false, features = ["threadsafe"] }
 html2text = "0.12"
+scraper = { version = "0.20", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt", "fs"] }
 
 [dev-dependencies]

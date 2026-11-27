@@ -26,6 +26,7 @@ pub struct ChapterMark {
 /// use domain::duration::Millis;
 /// use domain::ids::{BookId, ChapterIdx, ClipRef, DictId, EngineId, SegmentId, TranscriptId, VoiceId};
 /// use domain::m4b::M4bSpec;
+/// use domain::markup::Marks;
 /// use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript};
 /// use domain::utterances::Utterance;
 /// use uuid::Uuid;
@@ -36,6 +37,8 @@ pub struct ChapterMark {
 ///         chapter: ChapterIdx::new(chapter),
 ///         speaker: SpeakerRef::Narrator,
 ///         text: "Hello, world!".to_owned(),
+///         marks: Marks::none(),
+///         spoken: None,
 ///         render: Rendered {
 ///             voice: VoiceId::parse("en-US-Jenny").unwrap(),
 ///             utterance: Utterance::plain("Hello, world!"),
@@ -67,11 +70,23 @@ pub struct ChapterMark {
 /// assert_eq!(marks[0].title.as_deref(), Some("Prologue"));
 /// assert_eq!((marks[1].start, marks[1].end), (Millis::new(1500), Millis::new(3500)));
 /// assert_eq!(marks[1].title.as_deref(), Some("Chapter 1"));
+///
+/// // Tags are opt-in: a built spec has none until `with_tags` is called.
+/// assert_eq!(spec.title(), None);
+/// let spec = spec.with_tags("A Tale", "Someone");
+/// assert_eq!(spec.title(), Some("A Tale"));
+/// assert_eq!(spec.author(), Some("Someone"));
+///
+/// // An empty author (a book needn't have one) is simply not tagged.
+/// let spec = spec.with_tags("A Tale", "");
+/// assert_eq!(spec.author(), None);
 /// # Ok::<(), domain::transcript::TranscriptError>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct M4bSpec {
     chapters: Vec<ChapterMark>,
+    title: Option<String>,
+    author: Option<String>,
 }
 
 impl M4bSpec {
@@ -107,7 +122,34 @@ impl M4bSpec {
             }
         }
 
-        Self { chapters: marks }
+        Self {
+            chapters: marks,
+            title: None,
+            author: None,
+        }
+    }
+
+    /// Sets the title and author the finished file should be tagged with, so
+    /// players and library servers can name it. An empty `author` is left
+    /// untagged rather than written as a blank artist.
+    #[must_use]
+    pub fn with_tags(mut self, title: &str, author: &str) -> Self {
+        let non_empty = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+        self.title = non_empty(title);
+        self.author = non_empty(author);
+        self
+    }
+
+    /// The title to tag the file with, if any.
+    #[must_use]
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    /// The author to tag the file with, if any.
+    #[must_use]
+    pub fn author(&self) -> Option<&str> {
+        self.author.as_deref()
     }
 
     /// Returns the computed chapter marks, in order.

@@ -8,8 +8,13 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
-    http::{HeaderName, StatusCode, header::CONTENT_TYPE},
+    body::Body,
+    extract::{Path, Request, State},
+    http::{
+        HeaderValue, StatusCode,
+        header::{CONTENT_DISPOSITION, CONTENT_TYPE},
+    },
+    response::Response,
 };
 use domain::{
     analysis::{Analysis, IssueKind, SegmentAnalysis},
@@ -19,13 +24,22 @@ use domain::{
     transcript::{SpeakerRef, Transcript},
 };
 use serde::{Deserialize, Serialize};
+use tower::ServiceExt as _;
+use tower_http::services::ServeFile;
 
 use app::use_cases::audit::{
-    DeleteTranscript, GetAnalysis, GetClip, GetFinalizedAudio, GetReviewStatus, GetTranscript,
-    SetReviewStatus, SetReviewStatusError,
+    DeleteTranscript, GetAnalysis, GetClip, GetFinalizedAudio, GetLibraryEntry, GetReviewStatus,
+    GetTranscript, LocateFinalizedAudio, LocateFinalizedAudioError, SetReviewStatus,
+    SetReviewStatusError,
 };
+use app::use_cases::library::GetBook;
 
-use crate::{error::ApiError, hal::Links, parse, state::AppState};
+use crate::{
+    error::ApiError,
+    hal::{Link, Links},
+    parse,
+    state::AppState,
+};
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -64,6 +78,8 @@ pub struct SegmentDto {
     pub speaker: SpeakerRefDto,
     pub text: String,
     pub start_ms: u64,
+    /// What the engine is asked to say instead of `text`, when edited.
+    pub spoken: Option<String>,
     pub render: RenderedDto,
 }
 
@@ -74,6 +90,9 @@ pub struct TranscriptDto {
     pub engine: String,
     pub dicts: Vec<String>,
     pub revision: u64,
+    /// The m4b is the finished product: clips are gone, nothing can be
+    /// regenerated, analyzed, or finalized again. The text stays readable.
+    pub finalized: bool,
     pub segments: Vec<SegmentDto>,
     #[serde(rename = "_links")]
     pub links: Links,
@@ -89,6 +108,7 @@ fn transcript_dto(transcript: &Transcript) -> TranscriptDto {
             speaker: speaker_ref_dto(&entry.segment.speaker),
             text: entry.segment.text.clone(),
             start_ms: entry.start.get(),
+            spoken: entry.segment.spoken.clone(),
             render: RenderedDto {
                 voice: entry.segment.render.voice.to_string(),
                 text: entry.segment.render.utterance.text().to_owned(),
@@ -116,6 +136,7 @@ fn transcript_dto(transcript: &Transcript) -> TranscriptDto {
         engine: transcript.engine().to_string(),
         dicts: transcript.dicts().iter().map(ToString::to_string).collect(),
         revision: transcript.revision(),
+        finalized: transcript.is_finalized(),
         segments,
         links: Links::just_self(href),
     }
@@ -137,7 +158,9 @@ pub async fn get_transcript(
 }
 
 /// `DELETE /transcripts/{id}` — deletes the transcript and cascades to its
-/// analysis, review, and finalized audio, if any exist.
+/// analysis, review, and finalized audio, if any exist, and clears its
+/// book's library entry if that is this transcript's. The library's copy of
+/// the audio stays where it is.
 pub async fn delete_transcript(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -147,6 +170,7 @@ pub async fn delete_transcript(
         &state.store,
         state.store.clone(),
         &state.store,
+        state.store.clone(),
         state.store.clone(),
     )
     .run(id)
@@ -181,19 +205,34 @@ pub async fn get_clip(
     }))
 }
 
-/// Reads `handle` (a local filesystem path, per the `ClipStore`/
-/// `FinalizedAudio::path` "opaque handle" decision) in full and returns it
-/// with `content_type`. Not range-request/streaming capable — fine for
-/// short rendered clips; a known limitation for the (likely much larger)
-/// finalized m4b, revisit if that turns out to matter in practice.
+/// Serves the file at `handle` (a local filesystem path, per the
+/// `ClipStore`/`FinalizedAudio::path` "opaque handle" decision) as
+/// `content_type`, answering `request` the way a static file server would:
+/// the body is streamed from disk rather than read into memory, and a
+/// `Range` header gets a `206 Partial Content` slice — which is what lets a
+/// browser's player seek, and resume a download, in a multi-gigabyte m4b.
 pub(crate) async fn serve_audio_file(
     handle: &str,
     content_type: &'static str,
-) -> Result<(StatusCode, [(HeaderName, &'static str); 1], Vec<u8>), ApiError> {
-    let bytes = tokio::fs::read(handle)
-        .await
-        .map_err(|e| ApiError::internal(format!("reading {handle}: {e}")))?;
-    Ok((StatusCode::OK, [(CONTENT_TYPE, content_type)], bytes))
+    request: Request,
+) -> Result<Response, ApiError> {
+    let served = match ServeFile::new(handle).oneshot(request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    };
+    // `ServeFile` answers a missing or unreadable file with a bodiless
+    // error status of its own; say what went wrong in this API's shape.
+    if served.status().is_client_error() && served.status() != StatusCode::RANGE_NOT_SATISFIABLE {
+        return Err(ApiError::internal(format!(
+            "reading {handle}: {}",
+            served.status()
+        )));
+    }
+    let mut response = served.map(Body::new);
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    Ok(response)
 }
 
 /// `GET /clips/{id}/audio` — the clip's raw WAV bytes, so a browser
@@ -201,32 +240,102 @@ pub(crate) async fn serve_audio_file(
 pub async fn get_clip_audio(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<(StatusCode, [(HeaderName, &'static str); 1], Vec<u8>), ApiError> {
+    request: Request,
+) -> Result<Response, ApiError> {
     let clip = parse::uuid_id(&id, ClipRef::from_uuid)?;
     let handle = GetClip::new(state.clips.clone())
         .run(clip)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found(format!("no such clip: {clip}")))?;
-    serve_audio_file(&handle, "audio/wav").await
+    serve_audio_file(&handle, "audio/wav", request).await
+}
+
+/// Builds a `Content-Disposition: attachment` value naming the download
+/// `<title>.m4b`. Carries both forms RFC 6266 describes: a plain
+/// `filename=` restricted to safe ASCII (anything else becomes `_`), for
+/// clients that only read that, and a percent-encoded UTF-8 `filename*=`
+/// that preserves the real title for every current browser.
+fn attachment_disposition(title: &str) -> String {
+    use std::fmt::Write as _;
+
+    let title = title.trim();
+    let title = if title.is_empty() { "audiobook" } else { title };
+
+    let ascii: String = title
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '(' | ')') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+
+    let mut encoded = String::new();
+    for byte in title.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            // Writing to a `String` cannot fail.
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+
+    format!("attachment; filename=\"{ascii}.m4b\"; filename*=UTF-8''{encoded}.m4b")
 }
 
 /// `GET /transcripts/{id}/audio/file` — the finalized audiobook's raw m4b
-/// bytes, mirroring [`get_clip_audio`] for the same "browser needs actual
-/// bytes, not a handle" reason.
+/// bytes (the local file, or the library's copy when this transcript is the
+/// one in the library), sent as an attachment named after the book
+/// (`Content-Disposition: attachment; filename="<title>.m4b"`) so a browser
+/// saves it instead of opening its media player. The header has to come
+/// from here: the web UI is served from a different origin, and browsers
+/// ignore an `<a download>` attribute on a cross-origin link.
 pub async fn get_finalized_audio_file(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<(StatusCode, [(HeaderName, &'static str); 1], Vec<u8>), ApiError> {
+    request: Request,
+) -> Result<Response, ApiError> {
     let id = parse::uuid_id(&id, TranscriptId::from_uuid)?;
-    let audio = GetFinalizedAudio::new(state.store.clone())
+    let handle = LocateFinalizedAudio::new(
+        state.store.clone(),
+        state.store.clone(),
+        state.store.clone(),
+        state.publisher.clone(),
+    )
+    .run(id)
+    .await?
+    .ok_or_else(|| ApiError::not_found(format!("transcript {id} has no finalized audio yet")))?;
+
+    // The title is only for the download's file name, so a transcript or
+    // book that has gone missing falls back to a generic name rather than
+    // failing a download whose bytes are right there.
+    let title = match GetTranscript::new(state.store.clone())
         .run(id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
-        .ok_or_else(|| {
-            ApiError::not_found(format!("transcript {id} has no finalized audio yet"))
-        })?;
-    serve_audio_file(audio.path(), "audio/mp4").await
+    {
+        Some(transcript) => GetBook::new(state.store.clone())
+            .run(transcript.book())
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .map(|book| book.title().to_owned()),
+        None => None,
+    };
+
+    let mut response = serve_audio_file(&handle, "audio/mp4", request).await?;
+    // `attachment_disposition` only ever produces visible ASCII, which is
+    // always a valid header value.
+    if let Ok(disposition) = HeaderValue::from_str(&attachment_disposition(
+        title.as_deref().unwrap_or_default(),
+    )) {
+        response
+            .headers_mut()
+            .insert(CONTENT_DISPOSITION, disposition);
+    }
+    Ok(response)
 }
 
 fn issue_kind_str(kind: IssueKind) -> &'static str {
@@ -301,21 +410,60 @@ pub async fn get_analysis(
         .ok_or_else(|| ApiError::not_found(format!("transcript {id} has no analysis yet")))
 }
 
+/// Where the book's audio stands in the audiobook library, from this
+/// transcript's point of view.
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LibraryStateDto {
+    NotInLibrary,
+    InLibrary,
+    /// Another transcript of the same book is the one in the library.
+    OtherTranscript {
+        transcript: String,
+    },
+}
+
 #[derive(Serialize)]
 pub struct FinalizedAudioDto {
     pub transcript: String,
     pub revision: u64,
     pub path: String,
+    pub library: LibraryStateDto,
     #[serde(rename = "_links")]
     pub links: Links,
 }
 
-fn finalized_audio_dto(audio: &FinalizedAudio) -> FinalizedAudioDto {
+impl From<LocateFinalizedAudioError> for ApiError {
+    fn from(e: LocateFinalizedAudioError) -> Self {
+        match e {
+            LocateFinalizedAudioError::NoLibraryConfigured(_) => Self::conflict(e.to_string()),
+            LocateFinalizedAudioError::Transcripts(_)
+            | LocateFinalizedAudioError::Audio(_)
+            | LocateFinalizedAudioError::Entries(_)
+            | LocateFinalizedAudioError::Publisher(_) => Self::internal(e.to_string()),
+        }
+    }
+}
+
+/// `can_publish`: a library is configured, so `POST /jobs` with kind
+/// `publish_audiobook` can run. Advertised as a `publish` link, unless this
+/// transcript is already the one in the library.
+fn finalized_audio_dto(
+    audio: &FinalizedAudio,
+    can_publish: bool,
+    library: LibraryStateDto,
+) -> FinalizedAudioDto {
+    let href = format!("/transcripts/{}/audio", audio.transcript());
+    let mut links = vec![Link::get("self", href)];
+    if can_publish && !matches!(library, LibraryStateDto::InLibrary) {
+        links.push(Link::new("publish", "/jobs", "POST"));
+    }
     FinalizedAudioDto {
         transcript: audio.transcript().to_string(),
         revision: audio.revision(),
         path: audio.path().to_owned(),
-        links: Links::just_self(format!("/transcripts/{}/audio", audio.transcript())),
+        library,
+        links: Links(links),
     }
 }
 
@@ -328,10 +476,33 @@ pub async fn get_finalized_audio(
     let audio = GetFinalizedAudio::new(state.store.clone())
         .run(id)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    audio
-        .map(|a| Json(finalized_audio_dto(&a)))
-        .ok_or_else(|| ApiError::not_found(format!("transcript {id} has no finalized audio yet")))
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .ok_or_else(|| {
+            ApiError::not_found(format!("transcript {id} has no finalized audio yet"))
+        })?;
+
+    // A missing transcript means no entry.
+    let entry = match GetTranscript::new(state.store.clone())
+        .run(id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        Some(t) => GetLibraryEntry::new(state.store.clone())
+            .run(t.book())
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?,
+        None => None,
+    };
+    let library = match entry {
+        None => LibraryStateDto::NotInLibrary,
+        Some(e) if e.holds(id) => LibraryStateDto::InLibrary,
+        Some(e) => LibraryStateDto::OtherTranscript {
+            transcript: e.transcript().to_string(),
+        },
+    };
+
+    let can_publish = state.publisher.is_some();
+    Ok(Json(finalized_audio_dto(&audio, can_publish, library)))
 }
 
 fn review_status_str(status: ReviewStatus) -> &'static str {
@@ -457,4 +628,34 @@ pub async fn update_segment_review(
         .get(segment_id)
         .ok_or_else(|| ApiError::internal("review entry vanished immediately after being set"))?;
     Ok(Json(segment_review_dto(transcript_id, segment_id, entry)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::attachment_disposition;
+
+    #[test]
+    fn names_the_download_after_the_title() {
+        assert_eq!(
+            attachment_disposition("The Hobbit"),
+            "attachment; filename=\"The Hobbit.m4b\"; filename*=UTF-8''The%20Hobbit.m4b"
+        );
+    }
+
+    #[test]
+    fn keeps_header_unsafe_and_non_ascii_characters_out_of_the_plain_name() {
+        assert_eq!(
+            attachment_disposition("Café: \"A/B\""),
+            "attachment; filename=\"Caf__ _A_B_.m4b\"; \
+             filename*=UTF-8''Caf%C3%A9%3A%20%22A%2FB%22.m4b"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_a_generic_name_for_a_blank_title() {
+        assert_eq!(
+            attachment_disposition("  "),
+            "attachment; filename=\"audiobook.m4b\"; filename*=UTF-8''audiobook.m4b"
+        );
+    }
 }

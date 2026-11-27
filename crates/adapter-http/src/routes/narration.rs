@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use axum::{
     Json,
     extract::{Path, State},
-    http::{HeaderMap, HeaderName, StatusCode},
+    http::{HeaderMap, StatusCode},
 };
 use domain::{
     casting::Casting,
@@ -321,7 +321,8 @@ pub async fn list_voices(
 pub async fn get_voice_sample_audio(
     State(state): State<AppState>,
     Path((engine, voice)): Path<(String, String)>,
-) -> Result<(StatusCode, [(HeaderName, &'static str); 1], Vec<u8>), ApiError> {
+    request: axum::extract::Request,
+) -> Result<axum::response::Response, ApiError> {
     let engine_id = parse::engine_id(&engine)?;
     let voice_id = parse::voice_id(&voice)?;
     let handle = state
@@ -334,7 +335,7 @@ pub async fn get_voice_sample_audio(
                 "no sample rendered yet for engine {engine_id} voice {voice_id}"
             ))
         })?;
-    super::audit::serve_audio_file(&handle, "audio/wav").await
+    super::audit::serve_audio_file(&handle, "audio/wav", request).await
 }
 
 impl From<RefreshVoicesError> for ApiError {

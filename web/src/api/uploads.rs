@@ -4,7 +4,7 @@
 //! sandboxing), so instead of asking a user to type a server-side path,
 //! these functions upload the picked file's (or folder's) bytes directly
 //! and return the path the server saved them under — which the caller then
-//! passes straight into `jobs::ExtractionSource::Epub`/`Folder`.
+//! passes straight into `jobs::ExtractionSource::Epub`/`Ao3`/`Folder`.
 
 use serde::Deserialize;
 use wasm_bindgen::JsValue;
@@ -33,11 +33,12 @@ fn webkit_relative_path(file: &File) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Uploads a single `.epub` file, returning the server-side path
-/// `ExtractionSource::Epub` should reference.
-pub async fn upload_epub(file: &File) -> Result<String, ApiError> {
+/// Uploads one file (an `.epub`, or an AO3 `.html` download) as upload `kind`,
+/// returning the server-side path to pass into
+/// `ExtractionSource::Epub`/`Ao3`.
+pub async fn upload_file(file: &File, kind: &str) -> Result<String, ApiError> {
     let form = new_form()?;
-    form.append_with_str("kind", "epub")
+    form.append_with_str("kind", kind)
         .map_err(|e| ApiError(format!("{e:?}")))?;
     form.append_with_blob_and_filename("file", file, &file.name())
         .map_err(|e| ApiError(format!("{e:?}")))?;

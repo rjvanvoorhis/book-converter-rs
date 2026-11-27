@@ -1,11 +1,11 @@
-//! `GetJob`, `ListJobs`, `CancelJob`. Round 5 of the app-layer backlog.
+//! `GetJob`, `ListJobs`, `CancelJob`, `DeleteJob`. Round 5 of the app-layer backlog.
 
 use domain::{
     ids::JobId,
-    job::{Job, JobError},
+    job::{Job, JobError, JobState},
 };
 
-use crate::ports::jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError};
+use crate::ports::jobs::{JobQueue, JobQueueError, JobRecord, JobRepository, JobRepositoryError};
 
 /// Returns a single [`Job`].
 pub struct GetJob<R> {
@@ -49,7 +49,7 @@ impl<R: JobRepository> GetJob<R> {
     }
 }
 
-/// Lists every known [`Job`].
+/// Lists every known [`Job`] with its recorded times, newest first.
 pub struct ListJobs<R> {
     repo: R,
 }
@@ -60,7 +60,9 @@ impl<R: JobRepository> ListJobs<R> {
         Self { repo }
     }
 
-    /// Returns every known job.
+    /// Returns every known job, newest created first. Jobs with no recorded
+    /// time come last; ties are broken by job id so the order is
+    /// deterministic.
     ///
     /// # Errors
     /// [`JobRepositoryError`] if the backing store fails.
@@ -78,15 +80,110 @@ impl<R: JobRepository> ListJobs<R> {
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let repo = InMemoryJobRepository::default();
-    /// repo.save(&Job::new(JobId::from_uuid(Uuid::nil()), JobKind::ExtractBook)).await?;
+    /// let first = JobId::from_uuid(Uuid::from_u128(2));
+    /// let second = JobId::from_uuid(Uuid::from_u128(1));
+    /// repo.save(&Job::new(first, JobKind::ExtractBook)).await?;
+    /// repo.save(&Job::new(second, JobKind::ExtractBook)).await?;
     ///
     /// let jobs = ListJobs::new(&repo).run().await?;
-    /// assert_eq!(jobs.len(), 1);
+    /// assert_eq!(jobs.len(), 2);
+    /// // Saved second, so listed first.
+    /// assert_eq!(jobs[0].job.id(), second);
+    /// assert_eq!(jobs[1].job.id(), first);
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn run(&self) -> Result<Vec<Job>, JobRepositoryError> {
-        self.repo.list().await
+    pub async fn run(&self) -> Result<Vec<JobRecord>, JobRepositoryError> {
+        let mut records = self.repo.list().await?;
+        // `Option`'s ordering puts `None` first, so comparing in reverse puts
+        // the newest first and the untimed last.
+        records.sort_by(|a, b| {
+            b.created_ms
+                .cmp(&a.created_ms)
+                .then_with(|| a.job.id().cmp(&b.job.id()))
+        });
+        Ok(records)
+    }
+}
+
+/// Errors returned by [`DeleteJob::run`].
+#[derive(Debug, thiserror::Error)]
+pub enum DeleteJobError {
+    /// No job has the given id.
+    #[error("no such job: {0}")]
+    NotFound(JobId),
+    /// The job is still queued or running.
+    #[error("job {0} is still queued or running; cancel it first")]
+    NotFinished(JobId),
+    /// The repository failed.
+    #[error(transparent)]
+    Repository(#[from] JobRepositoryError),
+}
+
+/// Deletes a finished [`Job`]'s record. What the job produced is untouched.
+pub struct DeleteJob<R> {
+    repo: R,
+}
+
+impl<R: JobRepository> DeleteJob<R> {
+    /// Creates the use case over `repo`.
+    pub const fn new(repo: R) -> Self {
+        Self { repo }
+    }
+
+    /// Deletes the job with `id` if it has finished (`Succeeded`, `Failed`
+    /// or `Cancelled`).
+    ///
+    /// # Errors
+    /// See [`DeleteJobError`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::ids::JobId;
+    /// use domain::job::{Job, JobKind};
+    /// use uuid::Uuid;
+    /// use app::ports::jobs::JobRepository;
+    /// use app::testing::InMemoryJobRepository;
+    /// use app::use_cases::job_control::{DeleteJob, DeleteJobError};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let repo = InMemoryJobRepository::default();
+    /// let done = JobId::from_uuid(Uuid::from_u128(1));
+    /// let queued = JobId::from_uuid(Uuid::from_u128(2));
+    /// let mut job = Job::new(done, JobKind::ExtractBook);
+    /// job.start()?;
+    /// job.succeed()?;
+    /// repo.save(&job).await?;
+    /// repo.save(&Job::new(queued, JobKind::ExtractBook)).await?;
+    ///
+    /// // A finished job is deleted.
+    /// DeleteJob::new(&repo).run(done).await?;
+    /// assert!(repo.get(done).await?.is_none());
+    ///
+    /// // A queued one is refused and stays.
+    /// let err = DeleteJob::new(&repo).run(queued).await.unwrap_err();
+    /// assert!(matches!(err, DeleteJobError::NotFinished(id) if id == queued));
+    /// assert!(repo.get(queued).await?.is_some());
+    ///
+    /// // A missing one is not found.
+    /// let err = DeleteJob::new(&repo).run(done).await.unwrap_err();
+    /// assert!(matches!(err, DeleteJobError::NotFound(id) if id == done));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn run(&self, id: JobId) -> Result<(), DeleteJobError> {
+        let job = self
+            .repo
+            .get(id)
+            .await?
+            .ok_or(DeleteJobError::NotFound(id))?;
+        if matches!(job.state(), JobState::Queued | JobState::Running { .. }) {
+            return Err(DeleteJobError::NotFinished(id));
+        }
+        self.repo.delete(id).await?;
+        Ok(())
     }
 }
 

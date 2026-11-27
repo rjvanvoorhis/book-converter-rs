@@ -1,4 +1,4 @@
-//! The `books` and `series` resources: `GetBook`, `ListBooks`, series CRUD,
+//! The `books` and `series` resources: `GetBook`, `ListBookOverviews`, series CRUD,
 //! `AddToSeries`, `Reorder`.
 //!
 //! Every handler here returns `Result<_, ApiError>` whose possible causes
@@ -8,22 +8,25 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State, rejection::QueryRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header::LOCATION},
 };
 use domain::{
     book::{Book, BookSource, Chapter},
-    ids::{BookId, SeriesId},
+    ids::{BookId, ChapterIdx, SeriesId},
     series::{Membership, Series},
     transcript::Transcript,
 };
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
 
+use app::ports::persistence::{BookOverview, PageRequest};
 use app::use_cases::{
     audit::ListTranscriptsForBook,
     library::{
         AddToSeries, AddToSeriesError, CreateSeries, CreateSeriesError, DeleteSeries, GetBook,
-        GetSeries, ListBooks, ListSeries, RenameSeries, RenameSeriesError, Reorder, ReorderError,
+        GetSeries, ListBookOverviews, ListSeries, RenameChapter, RenameChapterError, RenameSeries,
+        RenameSeriesError, Reorder, ReorderError,
     },
 };
 
@@ -51,6 +54,7 @@ fn book_source_str(source: BookSource) -> &'static str {
     match source {
         BookSource::Folder => "folder",
         BookSource::Epub => "epub",
+        BookSource::Ao3 => "ao3",
         BookSource::Url => "url",
     }
 }
@@ -81,16 +85,126 @@ fn book_dto(book: &Book) -> BookDto {
     }
 }
 
-/// `GET /books`
+/// One transcript in a [`BookSummaryDto`].
+#[derive(Serialize)]
+pub struct BookTranscriptDto {
+    pub id: String,
+    pub revision: u64,
+    /// Finalizing ended editing (the clips are gone).
+    pub finalized: bool,
+    /// The revision the m4b was written at, if there is one; current when
+    /// it equals `revision`.
+    pub m4b_revision: Option<u64>,
+}
+
+/// A `GET /books` item: the book's identity and size, and what the pipeline
+/// has done for it. Chapter bodies are left out — they run to megabytes per
+/// book — and are on the `self` link. `chapters` and `words` are the counts
+/// stored when the book was saved, not computed for the response.
+#[derive(Serialize)]
+pub struct BookSummaryDto {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub source: &'static str,
+    pub chapters: u64,
+    pub words: u64,
+    pub speakers_detected: bool,
+    pub transcripts: Vec<BookTranscriptDto>,
+    /// The transcript whose audio is in the audiobook library.
+    pub in_library: Option<String>,
+    /// The audiobook library's reference to the work this book was imported
+    /// from; its audio is published beside that work. Matches a
+    /// `GET /library/ebooks` item's `id`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_work: Option<String>,
+    #[serde(rename = "_links")]
+    pub links: Links,
+}
+
+fn book_summary_dto(overview: &BookOverview) -> BookSummaryDto {
+    let href = format!("/books/{}", overview.id);
+    BookSummaryDto {
+        id: overview.id.to_string(),
+        title: overview.title.clone(),
+        author: overview.author.clone(),
+        source: book_source_str(overview.source),
+        chapters: overview.chapters,
+        words: overview.words,
+        speakers_detected: overview.speakers_detected,
+        transcripts: overview
+            .transcripts
+            .iter()
+            .map(|t| BookTranscriptDto {
+                id: t.summary.id.to_string(),
+                revision: t.summary.revision,
+                finalized: t.summary.finalized,
+                m4b_revision: t.m4b_revision,
+            })
+            .collect(),
+        in_library: overview.in_library.map(|t| t.to_string()),
+        library_work: overview.library_work.clone(),
+        links: Links(vec![
+            Link::get("self", href.clone()),
+            Link::get("transcripts", format!("{href}/transcripts")),
+        ]),
+    }
+}
+
+/// How many books `GET /books` returns when `per_page` isn't given.
+pub const DEFAULT_BOOKS_PER_PAGE: u32 = 50;
+/// The most books `GET /books` returns in one page.
+pub const MAX_BOOKS_PER_PAGE: u32 = 200;
+
+/// `GET /books`' query string.
+#[derive(Deserialize)]
+pub struct BooksQuery {
+    /// The page, counting from 1. Default 1.
+    #[serde(default)]
+    pub page: Option<u32>,
+    /// Books per page, 1 to [`MAX_BOOKS_PER_PAGE`]. Default
+    /// [`DEFAULT_BOOKS_PER_PAGE`].
+    #[serde(default)]
+    pub per_page: Option<u32>,
+}
+
+impl BooksQuery {
+    fn page_request(&self) -> Result<PageRequest, ApiError> {
+        let number = self.page.unwrap_or(1);
+        let size = self.per_page.unwrap_or(DEFAULT_BOOKS_PER_PAGE);
+        if size > MAX_BOOKS_PER_PAGE {
+            return Err(ApiError::bad_request(format!(
+                "per_page must be at most {MAX_BOOKS_PER_PAGE}"
+            )));
+        }
+        match (NonZeroU32::new(number), NonZeroU32::new(size)) {
+            (Some(number), Some(size)) => Ok(PageRequest { number, size }),
+            (None, _) => Err(ApiError::bad_request("page counts from 1")),
+            (_, None) => Err(ApiError::bad_request("per_page must be at least 1")),
+        }
+    }
+}
+
+/// `GET /books?page=&per_page=` — one page of book summaries, ordered by
+/// title. Past the last page `data` is empty and `total` still reports the
+/// whole listing.
 pub async fn list_books(
     State(state): State<AppState>,
-) -> Result<Json<Collection<BookDto>>, ApiError> {
-    let books = ListBooks::new(state.store.clone())
-        .run()
+    query: Result<Query<BooksQuery>, QueryRejection>,
+) -> Result<Json<Collection<BookSummaryDto>>, ApiError> {
+    // A query that doesn't parse (`page=x`) gets this API's JSON error
+    // body, not axum's plain-text rejection.
+    let Query(query) = query.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let request = query.page_request()?;
+    let page = ListBookOverviews::new(state.store.clone())
+        .run(request)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(Json(Collection::new(
-        books.iter().map(book_dto).collect(),
+    Ok(Json(Collection::paged(
+        page.items.iter().map(book_summary_dto).collect(),
+        page.total,
+        request.number.get(),
+        request.size.get(),
         "/books",
     )))
 }
@@ -109,6 +223,81 @@ pub async fn get_book(
         .ok_or_else(|| ApiError::not_found(format!("no such book: {id}")))
 }
 
+/// One chapter's position and title, without its body.
+#[derive(Serialize)]
+pub struct ChapterTitleDto {
+    pub index: u32,
+    pub title: Option<String>,
+}
+
+fn chapter_title_dtos(book: &Book) -> Vec<ChapterTitleDto> {
+    book.chapters()
+        .iter()
+        .zip(0u32..)
+        .map(|(chapter, index)| ChapterTitleDto {
+            index,
+            title: chapter.title().map(str::to_owned),
+        })
+        .collect()
+}
+
+/// `GET /books/{id}/chapters` — every chapter's index and title, in order.
+/// `GET /books/{id}` carries every chapter body, which is megabytes for a
+/// long book; this is what a page that only needs the names fetches.
+pub async fn list_chapters(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Collection<ChapterTitleDto>>, ApiError> {
+    let id = parse::uuid_id(&id, BookId::from_uuid)?;
+    let book = GetBook::new(state.store.clone())
+        .run(id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("no such book: {id}")))?;
+    Ok(Json(Collection::new(
+        chapter_title_dtos(&book),
+        format!("/books/{id}/chapters"),
+    )))
+}
+
+#[derive(Deserialize)]
+pub struct RenameChapterRequest {
+    pub title: Option<String>,
+}
+
+impl From<RenameChapterError> for ApiError {
+    fn from(e: RenameChapterError) -> Self {
+        match e {
+            RenameChapterError::NotFound(_) | RenameChapterError::Rename(_) => {
+                Self::not_found(e.to_string())
+            }
+            RenameChapterError::Repository(_) => Self::internal(e.to_string()),
+        }
+    }
+}
+
+/// `PUT /books/{id}/chapters/{index}`
+pub async fn rename_chapter(
+    State(state): State<AppState>,
+    Path((id, index)): Path<(String, u32)>,
+    Json(body): Json<RenameChapterRequest>,
+) -> Result<Json<ChapterTitleDto>, ApiError> {
+    let id = parse::uuid_id(&id, BookId::from_uuid)?;
+    RenameChapter::new(state.store.clone())
+        .run(id, ChapterIdx::new(index), body.title.as_deref())
+        .await?;
+    let book = GetBook::new(state.store.clone())
+        .run(id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("no such book: {id}")))?;
+    chapter_title_dtos(&book)
+        .into_iter()
+        .nth(index as usize)
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found(format!("no such chapter: {index}")))
+}
+
 /// A transcript summary, for a book's "which transcripts exist for me"
 /// lookup — deliberately smaller than `routes::audit::TranscriptDto` (no
 /// segments), since this is only ever used to answer "has this book been
@@ -119,6 +308,7 @@ pub struct TranscriptSummaryDto {
     pub book: String,
     pub engine: String,
     pub revision: u64,
+    pub finalized: bool,
     #[serde(rename = "_links")]
     pub links: Links,
 }
@@ -129,6 +319,7 @@ fn transcript_summary_dto(transcript: &Transcript) -> TranscriptSummaryDto {
         book: transcript.book().to_string(),
         engine: transcript.engine().as_str().to_owned(),
         revision: transcript.revision(),
+        finalized: transcript.is_finalized(),
         links: Links(vec![Link::get(
             "transcript",
             format!("/transcripts/{}", transcript.id()),

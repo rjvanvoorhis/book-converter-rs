@@ -24,6 +24,8 @@ use app::ports::{
 use domain::{
     generation::GenerateParams,
     ids::{BookId, EngineId, JobId, TranscriptId, VoiceId},
+    publication::PublishParams,
+    regeneration::RegenerateParams,
 };
 
 /// An in-memory [`JobQueue`]. See the module doc comment for why this isn't
@@ -37,6 +39,8 @@ pub struct InMemoryJobQueue {
     analyze_segments: Mutex<BTreeMap<JobId, TranscriptId>>,
     finalize_audiobook: Mutex<BTreeMap<JobId, TranscriptId>>,
     generate_sample: Mutex<BTreeMap<JobId, (EngineId, VoiceId)>>,
+    regenerate_segments: Mutex<BTreeMap<JobId, RegenerateParams>>,
+    publish_audiobook: Mutex<BTreeMap<JobId, PublishParams>>,
 }
 
 impl InMemoryJobQueue {
@@ -124,6 +128,30 @@ impl JobQueue for InMemoryJobQueue {
             .lock()
             .expect("queue mutex poisoned")
             .insert(job, (engine, voice));
+        Ok(())
+    }
+
+    async fn enqueue_regenerate_segments(
+        &self,
+        job: JobId,
+        params: RegenerateParams,
+    ) -> Result<(), JobQueueError> {
+        self.regenerate_segments
+            .lock()
+            .expect("queue mutex poisoned")
+            .insert(job, params);
+        Ok(())
+    }
+
+    async fn enqueue_publish_audiobook(
+        &self,
+        job: JobId,
+        params: PublishParams,
+    ) -> Result<(), JobQueueError> {
+        self.publish_audiobook
+            .lock()
+            .expect("queue mutex poisoned")
+            .insert(job, params);
         Ok(())
     }
 

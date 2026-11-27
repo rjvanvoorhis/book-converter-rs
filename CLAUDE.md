@@ -42,11 +42,14 @@ Rules, enforced by `scripts/check-deps.py` (run via `/check`):
 - Wiring happens only in `bin`. No DI container; construct by hand.
 
 Built: `adapter-store` (SQLite repos + job queue + clip files), `adapter-extract`
-(folder/epub), `adapter-media` (ffmpeg: m4b), `adapter-tts-pockettts`,
+(folder/epub/AO3 HTML), `adapter-media` (ffmpeg: m4b; clip analysis), `adapter-tts-pockettts`,
 `adapter-http` (axum REST API; the worker is in-process per the one-process
 decision, not a separate `adapter-worker` crate), `adapter-speakers`
-(quote-attribution sieve + GLiNER NER). Still planned: more
-`adapter-tts-<engine>` crates. Start with fewer crates and split when
+(quote-attribution sieve + GLiNER NER), `adapter-audiobookshelf`
+(`LibraryPublisher`: move the m4b into an Audiobookshelf library + rescan;
+`LibraryCatalog`: list the library's epubs that have no audio and fetch one
+for import).
+Still planned: more `adapter-tts-<engine>` crates. Start with fewer crates and split when
 dependencies diverge.
 
 ## Commands
@@ -83,17 +86,33 @@ trunk serve                                       # dev server at http://127.0.0
 trunk build                                       # production build to web/dist/
 ```
 
-`cargo xtask` (see `xtask/src/main.rs`) runs `bin` and `trunk serve`
-together (interleaved, prefixed output; Ctrl+C stops both) for local
-development:
+`cargo xtask` (see `xtask/src/main.rs`) runs `bin` (built `--release`: this
+is the everyday way to start the app) and `trunk serve` together
+(interleaved, prefixed output; Ctrl+C stops both):
 
 ```
 cargo xtask [--engine-url URL] [--bind-addr ADDR] [--output-dir DIR] [--ner-model-dir DIR]
+           [--library-dir DIR --abs-url URL --abs-library-id ID --abs-token TOKEN]
 ```
 
 `--ner-model-dir` points `bin` at a GLiNER model directory (e.g.
 `models/gliner_small-v2.1`) for NER-backed speaker detection; omitted,
 `adapter-speakers` runs its heuristic-only fallback.
+
+The four `--library-dir`/`--abs-*` flags go together (all or none; `bin`
+checks) and enable publishing finished m4b files into an Audiobookshelf
+library, and importing that library's epubs that have no audiobook yet: `--library-dir` is that library's folder as this machine sees it,
+`--abs-token` an admin's API key. The token can instead come from the
+`FORGE_ABS_TOKEN` env var, which keeps it out of shell history; `xtask`
+passes it to `bin` only through that env var. `bin` takes the same flags.
+
+Every `xtask` flag also reads a `FORGE_*` env var (`FORGE_ENGINE_URL`,
+`FORGE_BIND_ADDR`, `FORGE_OUTPUT_DIR`, `FORGE_NER_MODEL_DIR`,
+`FORGE_LIBRARY_DIR`, `FORGE_ABS_URL`, `FORGE_ABS_LIBRARY_ID`,
+`FORGE_ABS_TOKEN`), and `xtask` loads those from a git-ignored `.env` at
+the repo root first, so a bare `cargo xtask` gets local defaults —
+including the Audiobookshelf API key. Precedence: flag, then real
+environment, then `.env`. Never commit `.env`.
 
 It does *not* start `pocket-tts-adapter` (a separate sibling project) —
 have that running first (default `http://localhost:8000`, overridable via

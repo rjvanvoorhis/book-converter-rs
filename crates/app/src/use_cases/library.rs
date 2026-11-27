@@ -2,13 +2,16 @@
 //! the app-layer backlog.
 
 use domain::{
-    book::Book,
-    ids::{BookId, SeriesId},
+    book::{Book, BookError},
+    ids::{BookId, ChapterIdx, SeriesId},
     series::{Membership, Series, SeriesError},
 };
 
 use crate::ports::{
-    persistence::{BookRepository, BookRepositoryError, SeriesRepository, SeriesRepositoryError},
+    persistence::{
+        BookOverview, BookOverviews, BookOverviewsError, BookRepository, BookRepositoryError, Page,
+        PageRequest, SeriesRepository, SeriesRepositoryError,
+    },
     system::IdGenerator,
 };
 
@@ -92,6 +95,79 @@ impl<R: BookRepository> ListBooks<R> {
     /// ```
     pub async fn run(&self) -> Result<Vec<Book>, BookRepositoryError> {
         self.repo.list().await
+    }
+}
+
+/// Lists books as [`BookOverview`]s, a page at a time.
+pub struct ListBookOverviews<O> {
+    overviews: O,
+}
+
+impl<O: BookOverviews> ListBookOverviews<O> {
+    /// Creates the use case over `overviews`.
+    pub const fn new(overviews: O) -> Self {
+        Self { overviews }
+    }
+
+    /// Returns `page` of the books listing, ordered by title. A page past
+    /// the end is empty; `total` still reports the whole listing.
+    ///
+    /// # Errors
+    /// [`BookOverviewsError`] if the backing store fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::num::NonZeroU32;
+    /// use domain::book::BookSource;
+    /// use domain::ids::BookId;
+    /// use uuid::Uuid;
+    /// use app::ports::persistence::{BookOverview, PageRequest};
+    /// use app::testing::InMemoryBookOverviews;
+    /// use app::use_cases::library::ListBookOverviews;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let overview = |n: u128, title: &str| BookOverview {
+    ///     id: BookId::from_uuid(Uuid::from_u128(n)),
+    ///     title: title.to_owned(),
+    ///     author: String::new(),
+    ///     source: BookSource::Epub,
+    ///     chapters: 1,
+    ///     words: 4,
+    ///     speakers_detected: false,
+    ///     transcripts: Vec::new(),
+    ///     in_library: None,
+    ///     library_work: None,
+    /// };
+    /// let overviews = InMemoryBookOverviews::new(vec![
+    ///     overview(1, "zebra"),
+    ///     overview(2, "Apple"),
+    ///     overview(3, "Mango"),
+    /// ]);
+    /// let page = |number| PageRequest {
+    ///     number: NonZeroU32::new(number).unwrap(),
+    ///     size: NonZeroU32::new(2).unwrap(),
+    /// };
+    /// let list = ListBookOverviews::new(&overviews);
+    ///
+    /// let first = list.run(page(1)).await?;
+    /// assert_eq!(first.total, 3);
+    /// let titles: Vec<&str> = first.items.iter().map(|o| o.title.as_str()).collect();
+    /// assert_eq!(titles, ["Apple", "Mango"]);
+    ///
+    /// let second = list.run(page(2)).await?;
+    /// assert_eq!(second.items.len(), 1);
+    /// assert_eq!(second.items[0].title, "zebra");
+    ///
+    /// let past_the_end = list.run(page(3)).await?;
+    /// assert!(past_the_end.items.is_empty());
+    /// assert_eq!(past_the_end.total, 3);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn run(&self, page: PageRequest) -> Result<Page<BookOverview>, BookOverviewsError> {
+        self.overviews.list(page).await
     }
 }
 
@@ -194,6 +270,84 @@ impl<R: SeriesRepository> ListSeries<R> {
     /// [`SeriesRepositoryError`] if the backing store fails.
     pub async fn run(&self) -> Result<Vec<Series>, SeriesRepositoryError> {
         self.repo.list().await
+    }
+}
+
+/// Renames one chapter of an existing [`Book`].
+pub struct RenameChapter<R> {
+    repo: R,
+}
+
+/// Errors returned by [`RenameChapter::run`].
+#[derive(Debug, thiserror::Error)]
+pub enum RenameChapterError {
+    /// No book has the given id.
+    #[error("no such book: {0}")]
+    NotFound(BookId),
+    /// The book has no such chapter.
+    #[error(transparent)]
+    Rename(#[from] BookError),
+    /// The repository failed to read or save the book.
+    #[error(transparent)]
+    Repository(#[from] BookRepositoryError),
+}
+
+impl<R: BookRepository> RenameChapter<R> {
+    /// Creates the use case over `repo`.
+    pub const fn new(repo: R) -> Self {
+        Self { repo }
+    }
+
+    /// Renames `chapter` of the book with `book` to `title` (a blank or
+    /// `None` title leaves it untitled).
+    ///
+    /// # Errors
+    /// See [`RenameChapterError`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::book::{Book, BookSource, Chapter};
+    /// use domain::ids::{BookId, ChapterIdx};
+    /// use uuid::Uuid;
+    /// use app::ports::persistence::BookRepository;
+    /// use app::testing::InMemoryBookRepository;
+    /// use app::use_cases::library::{RenameChapter, RenameChapterError};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let repo = InMemoryBookRepository::default();
+    /// let id = BookId::from_uuid(Uuid::nil());
+    /// let chapter = Chapter::new(None, "Once upon a time.".to_owned())?;
+    /// repo.seed(Book::new(id, "A Tale", "", BookSource::Epub, vec![chapter])?);
+    ///
+    /// RenameChapter::new(&repo).run(id, ChapterIdx::new(0), Some("Prologue")).await?;
+    /// let book = repo.get(id).await?.unwrap();
+    /// assert_eq!(book.chapters()[0].title(), Some("Prologue"));
+    ///
+    /// let err = RenameChapter::new(&repo).run(id, ChapterIdx::new(4), Some("x")).await;
+    /// assert!(matches!(err, Err(RenameChapterError::Rename(_))));
+    ///
+    /// let missing = BookId::from_uuid(Uuid::from_u128(9));
+    /// let err = RenameChapter::new(&repo).run(missing, ChapterIdx::new(0), None).await;
+    /// assert!(matches!(err, Err(RenameChapterError::NotFound(_))));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn run(
+        &self,
+        book: BookId,
+        chapter: ChapterIdx,
+        title: Option<&str>,
+    ) -> Result<(), RenameChapterError> {
+        let mut record = self
+            .repo
+            .get(book)
+            .await?
+            .ok_or(RenameChapterError::NotFound(book))?;
+        record.rename_chapter(chapter, title)?;
+        self.repo.save(&record).await?;
+        Ok(())
     }
 }
 

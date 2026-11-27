@@ -2,11 +2,15 @@
 //! transcript's `revision`, the same stale-by-comparison idea
 //! [`crate::analysis::Analysis`] uses: regenerating or editing a segment
 //! bumps the transcript's revision, which leaves any previously finalized
-//! audio stale until it's rebuilt.
+//! audio stale until it's rebuilt. The record points at where
+//! `adapter-media` wrote the file. That stays true while the audio is in the
+//! audiobook library: the local file is then gone, and this is where it
+//! returns to if another transcript of the book replaces it (see
+//! `crate::publication::LibraryEntry`).
 
 use crate::{ids::TranscriptId, transcript::Transcript};
 
-/// Errors returned by [`FinalizedAudio::new`].
+/// Errors returned by [`FinalizedAudio::new`] and [`FinalizedAudio::from_stored`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FinalizedAudioError {
     /// The path was empty after trimming.
@@ -26,6 +30,7 @@ pub enum FinalizedAudioError {
 /// use domain::duration::Millis;
 /// use domain::finalized_audio::{FinalizedAudio, FinalizedAudioError};
 /// use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
+/// use domain::markup::Marks;
 /// use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript};
 /// use domain::utterances::Utterance;
 /// use uuid::Uuid;
@@ -36,6 +41,8 @@ pub enum FinalizedAudioError {
 ///         chapter: ChapterIdx::new(0),
 ///         speaker: SpeakerRef::Narrator,
 ///         text: "Hello, world!".to_owned(),
+///         marks: Marks::none(),
+///         spoken: None,
 ///         render: Rendered {
 ///             voice: VoiceId::parse("en-US-Jenny").unwrap(),
 ///             utterance: Utterance::plain("Hello, world!"),
@@ -67,6 +74,7 @@ pub enum FinalizedAudioError {
 /// // loading a saved row back, not for everyday use.
 /// let reloaded = FinalizedAudio::from_stored(transcript.id(), 3, "/library/book-1.m4b")?;
 /// assert_eq!(reloaded.revision(), 3);
+///
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +110,8 @@ impl FinalizedAudio {
     /// [`Transcript`] on hand to derive `revision` from the way `new` does,
     /// and re-deriving it from the *current* transcript would silently
     /// stamp the wrong (current, not historical) revision, defeating
-    /// [`Self::is_stale_for`]. Everything else should use [`Self::new`].
+    /// [`Self::is_stale_for`]. Everything else
+    /// should use [`Self::new`].
     ///
     /// # Errors
     /// [`FinalizedAudioError::EmptyPath`] if `path` is empty after trimming.

@@ -7,9 +7,15 @@
 //! transition methods (`start`/`advance`/`succeed`/`fail`/`cancel`), so
 //! [`rebuild`] does exactly that instead of needing a `from_stored`.
 
-use app::ports::jobs::{JobRepository, JobRepositoryError};
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use app::ports::jobs::{JobRecord, JobRepository, JobRepositoryError};
 use domain::ids::JobId;
 use domain::job::{Job, JobKind, JobState, Progress};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -31,6 +37,7 @@ enum JobKindRow {
     CleanSegments,
     FinalizeAudiobook,
     GenerateSample,
+    PublishAudiobook,
 }
 
 impl From<JobKind> for JobKindRow {
@@ -44,6 +51,7 @@ impl From<JobKind> for JobKindRow {
             JobKind::CleanSegments => Self::CleanSegments,
             JobKind::FinalizeAudiobook => Self::FinalizeAudiobook,
             JobKind::GenerateSample => Self::GenerateSample,
+            JobKind::PublishAudiobook => Self::PublishAudiobook,
         }
     }
 }
@@ -59,6 +67,7 @@ impl From<JobKindRow> for JobKind {
             JobKindRow::CleanSegments => Self::CleanSegments,
             JobKindRow::FinalizeAudiobook => Self::FinalizeAudiobook,
             JobKindRow::GenerateSample => Self::GenerateSample,
+            JobKindRow::PublishAudiobook => Self::PublishAudiobook,
         }
     }
 }
@@ -140,12 +149,40 @@ fn rebuild(row: JobRow) -> Result<Job, JobRepositoryError> {
     Ok(job)
 }
 
+/// Milliseconds since the Unix epoch, as the job store's timestamp.
+fn now_ms() -> Result<i64, JobRepositoryError> {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(err)?
+        .as_millis();
+    i64::try_from(ms).map_err(err)
+}
+
 impl JobRepository for SqliteStore {
     async fn save(&self, job: &Job) -> Result<(), JobRepositoryError> {
-        let row = JobRow::from(job);
-        self.save_row(TABLE, job.id().to_string(), &row)
-            .await
-            .map_err(err)
+        let json = serde_json::to_string(&JobRow::from(job)).map_err(err)?;
+        let id = job.id().to_string();
+        let now = now_ms()?;
+        let finished = matches!(
+            job.state(),
+            JobState::Succeeded | JobState::Failed { .. } | JobState::Cancelled
+        )
+        .then_some(now);
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().expect("sqlite connection mutex poisoned");
+            conn.execute(
+                "INSERT INTO jobs (id, data, created_at, finished_at) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                     data = excluded.data, \
+                     finished_at = COALESCE(jobs.finished_at, excluded.finished_at)",
+                params![id, json, now, finished],
+            )?;
+            Ok::<(), rusqlite::Error>(())
+        })
+        .await
+        .map_err(err)?
+        .map_err(err)
     }
 
     async fn get(&self, id: JobId) -> Result<Option<Job>, JobRepositoryError> {
@@ -153,8 +190,31 @@ impl JobRepository for SqliteStore {
         row.map(rebuild).transpose()
     }
 
-    async fn list(&self) -> Result<Vec<Job>, JobRepositoryError> {
-        let rows: Vec<JobRow> = self.list_rows(TABLE).await.map_err(err)?;
-        rows.into_iter().map(rebuild).collect()
+    async fn list(&self) -> Result<Vec<JobRecord>, JobRepositoryError> {
+        type Raw = (String, Option<i64>, Option<i64>);
+        let conn = Arc::clone(&self.conn);
+        let raw: Vec<Raw> = tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<Raw>> {
+            let conn = conn.lock().expect("sqlite connection mutex poisoned");
+            let mut stmt = conn.prepare("SELECT data, created_at, finished_at FROM jobs")?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect()
+        })
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+        raw.into_iter()
+            .map(|(json, created, finished)| {
+                let stored: JobRow = serde_json::from_str(&json).map_err(err)?;
+                Ok(JobRecord {
+                    job: rebuild(stored)?,
+                    created_ms: created.and_then(|ms| u64::try_from(ms).ok()),
+                    finished_ms: finished.and_then(|ms| u64::try_from(ms).ok()),
+                })
+            })
+            .collect()
+    }
+
+    async fn delete(&self, id: JobId) -> Result<(), JobRepositoryError> {
+        self.delete_row(TABLE, id.to_string()).await.map_err(err)
     }
 }

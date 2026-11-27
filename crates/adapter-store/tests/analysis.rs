@@ -5,6 +5,7 @@ use domain::duration::Millis;
 use domain::ids::{
     BookId, ChapterIdx, ClipRef, DictId, EngineId, SegmentId, TranscriptId, VoiceId,
 };
+use domain::markup::Marks;
 use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript};
 use domain::utterances::Utterance;
 use uuid::Uuid;
@@ -15,6 +16,8 @@ fn segment(id: u32, duration_ms: u64) -> Segment {
         chapter: ChapterIdx::new(0),
         speaker: SpeakerRef::Narrator,
         text: "Hello, world!".to_owned(),
+        marks: Marks::none(),
+        spoken: None,
         render: Rendered {
             voice: VoiceId::parse("en-US-Jenny").unwrap(),
             utterance: Utterance::plain("Hello, world!"),

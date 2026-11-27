@@ -51,6 +51,15 @@ impl ApiError {
         }
     }
 
+    /// A server this one depends on (the audiobook library) refused the
+    /// request or couldn't be reached.
+    pub fn bad_gateway(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            message: message.into(),
+        }
+    }
+
     /// An adapter (database, queue, filesystem, ...) failed.
     pub fn internal(message: impl Into<String>) -> Self {
         Self {

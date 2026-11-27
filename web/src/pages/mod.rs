@@ -1,7 +1,9 @@
 pub mod audit;
+mod audit_edit;
 pub mod book_detail;
 pub mod jobs;
 pub mod library;
+mod library_ebooks;
 pub mod narration;
 pub mod series_detail;
 pub mod speakers;

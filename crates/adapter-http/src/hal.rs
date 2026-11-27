@@ -5,11 +5,11 @@
 //!   navigate without hard-coding this API's URL structure.
 //! - Every collection response is wrapped in `{"data": [...], "total":
 //!   ..., "page": ..., "_links": [...]}` rather than a bare JSON array, so
-//!   pagination can be added later without an incompatible response shape
-//!   change. None of this API's `List*` use cases paginate server-side yet
-//!   (each returns its full result set), so `page` is always `1` and
-//!   `total` always equals `data.len()` for now — the wrapper shape is
-//!   forward-compatible with real pagination once a use case needs it.
+//!   a collection can be paged without changing its shape. A paged
+//!   collection ([`Collection::paged`], so far only `GET /books`) reports
+//!   the whole listing's `total`, its `page` and `per_page`, and `prev` /
+//!   `next` links where those pages exist. The rest still return their full
+//!   result set as page 1, with no `per_page`.
 //! - Every resource-shaped DTO's own identifier field is named plainly
 //!   `id`, never e.g. `book_id` — the caller already knows which kind of
 //!   id it is from the endpoint it called.
@@ -71,8 +71,12 @@ impl FromIterator<Link> for Links {
 #[derive(Serialize)]
 pub struct Collection<T> {
     pub data: Vec<T>,
-    pub total: usize,
+    /// How many items the whole collection holds, across every page.
+    pub total: u64,
     pub page: u32,
+    /// The page size; absent on a collection that isn't paged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_page: Option<u32>,
     #[serde(rename = "_links")]
     pub links: Links,
 }
@@ -82,12 +86,35 @@ impl<T> Collection<T> {
     /// a `self` link at `self_href`.
     #[must_use]
     pub fn new(data: Vec<T>, self_href: impl Into<String>) -> Self {
-        let total = data.len();
+        let total = data.len() as u64;
         Self {
             data,
             total,
             page: 1,
+            per_page: None,
             links: Links::just_self(self_href),
+        }
+    }
+
+    /// Wraps `data` as page `page` (1-based) of a collection of `total`
+    /// items served `per_page` at a time from `base_href`. Adds `prev` and
+    /// `next` links where those pages hold something.
+    #[must_use]
+    pub fn paged(data: Vec<T>, total: u64, page: u32, per_page: u32, base_href: &str) -> Self {
+        let href = |n: u32| format!("{base_href}?page={n}&per_page={per_page}");
+        let mut links = vec![Link::get("self", href(page))];
+        if page > 1 {
+            links.push(Link::get("prev", href(page - 1)));
+        }
+        if u64::from(page) * u64::from(per_page) < total {
+            links.push(Link::get("next", href(page + 1)));
+        }
+        Self {
+            data,
+            total,
+            page,
+            per_page: Some(per_page),
+            links: Links(links),
         }
     }
 }

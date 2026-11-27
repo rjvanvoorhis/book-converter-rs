@@ -53,6 +53,13 @@ impl ClipStore for FileClipStore {
         }
         Ok(path_to_string(&path))
     }
+
+    async fn delete(&self, clip: ClipRef) -> Result<(), ClipStoreError> {
+        match tokio::fs::remove_file(self.path_for(clip)).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(err(e)),
+            _ => Ok(()),
+        }
+    }
 }
 
 fn path_to_string(path: &Path) -> String {

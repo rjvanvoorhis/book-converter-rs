@@ -7,6 +7,7 @@
 pub mod audit;
 pub mod jobs;
 pub mod library;
+pub mod library_ebooks;
 pub mod narration;
 pub mod speakers;
 pub mod uploads;
@@ -127,6 +128,11 @@ pub(crate) async fn post<B: Serialize, T: DeserializeOwned>(
 ) -> Result<T, ApiError> {
     let body = serde_json::to_string(body).map_err(|e| ApiError(e.to_string()))?;
     parse(&send(Method::POST, path, Some(body)).await?)
+}
+
+/// A `POST` with no body, for an action its URL fully describes.
+pub(crate) async fn post_empty<T: DeserializeOwned>(path: &str) -> Result<T, ApiError> {
+    parse(&send(Method::POST, path, None).await?)
 }
 
 pub(crate) async fn post_multipart<T: DeserializeOwned>(

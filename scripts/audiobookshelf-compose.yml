@@ -1,0 +1,21 @@
+# Audiobookshelf server for browsing/downloading Forge's finished m4b files.
+# Launch with scripts/audiobookshelf.ps1 (it creates the folders below first).
+# Paths are relative to this file.
+services:
+  audiobookshelf:
+    image: ghcr.io/advplyr/audiobookshelf:latest
+    container_name: audiobookshelf
+    restart: unless-stopped
+    ports:
+      - "13378:80"
+    environment:
+      - TZ=America/New_York
+    volumes:
+      # The library. Mirrors production, where the library holds only
+      # published books: `bin` writes there from the host when it publishes
+      # (`PublishAudiobook`) and tells this server to rescan. Read-only, so
+      # the server itself can never modify or delete the files.
+      - ../forge-out/library:/audiobooks:ro
+      # Audiobookshelf's own state (users, progress, covers, cache).
+      - ../forge-out/abs/config:/config
+      - ../forge-out/abs/metadata:/metadata

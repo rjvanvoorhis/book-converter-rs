@@ -20,6 +20,10 @@
 # workflow.
 .claude/settings.local.json
 
+# Local `cargo xtask` defaults (FORGE_* variables, including the
+# Audiobookshelf API key). Per-machine and secret; never committed.
+/.env
+
 # Python bytecode cache, created by running scripts/check-deps.py.
 __pycache__/
 *.py[cod]

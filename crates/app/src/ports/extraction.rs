@@ -6,6 +6,7 @@ use std::{future::Future, ops::Range};
 use domain::{
     book::{Book, BookSource},
     ids::ChapterIdx,
+    markup::StyleSpan,
 };
 
 /// Where to extract a book from, and the real provenance (a path, a URL)
@@ -19,6 +20,8 @@ pub enum ExtractionSource {
     Folder(String),
     /// An EPUB file, at this path.
     Epub(String),
+    /// An Archive of Our Own HTML download, at this path.
+    Ao3(String),
     /// A URL.
     Url(String),
 }
@@ -30,6 +33,7 @@ impl ExtractionSource {
         match self {
             Self::Folder(_) => BookSource::Folder,
             Self::Epub(_) => BookSource::Epub,
+            Self::Ao3(_) => BookSource::Ao3,
             Self::Url(_) => BookSource::Url,
         }
     }
@@ -43,6 +47,9 @@ pub struct ExtractedChapter {
     pub title: Option<String>,
     /// The chapter's body text.
     pub body: String,
+    /// Formatting spans, as byte ranges into `body`; unvalidated, like the
+    /// rest of this type.
+    pub marks: Vec<StyleSpan>,
 }
 
 /// A book's title, author, and chapters, as extracted — before `domain`

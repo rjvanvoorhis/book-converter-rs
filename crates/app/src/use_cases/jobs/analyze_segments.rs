@@ -10,7 +10,7 @@
 //! if a real need for concurrent probing shows up.
 
 use domain::{
-    analysis::{Analysis, AnalysisError, SegmentAnalysis},
+    analysis::{Analysis, AnalysisError, Finding, SegmentAnalysis},
     ids::{ClipRef, JobId, TranscriptId},
     job::{Job, JobError, JobKind, JobState, Progress, ProgressError},
 };
@@ -105,6 +105,10 @@ pub enum RunAnalyzeSegmentsError {
     /// No transcript has the given id.
     #[error("no such transcript: {0}")]
     TranscriptNotFound(TranscriptId),
+    /// The transcript has been finalized: its clips are gone, so there is no
+    /// audio left to analyze.
+    #[error("transcript {0} has been finalized; its clips are gone")]
+    Finalized(TranscriptId),
     /// The job wasn't in a state `RunAnalyzeSegments` could transition from.
     #[error(transparent)]
     Transition(#[from] JobError),
@@ -186,6 +190,7 @@ where
     ///
     /// ```
     /// use std::collections::BTreeMap;
+    /// use domain::markup::Marks;
     /// use domain::analysis::{Finding, IssueKind};
     /// use domain::duration::Millis;
     /// use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
@@ -207,6 +212,8 @@ where
     ///         chapter: ChapterIdx::new(0),
     ///         speaker: SpeakerRef::Narrator,
     ///         text: "Hello, world!".to_owned(),
+    ///         marks: Marks::none(),
+    ///         spoken: None,
     ///         render: Rendered {
     ///             voice: VoiceId::parse("en-US-Jenny").unwrap(),
     ///             utterance: Utterance::plain("Hello, world!"),
@@ -327,6 +334,9 @@ where
             .get(transcript_id)
             .await?
             .ok_or(RunAnalyzeSegmentsError::TranscriptNotFound(transcript_id))?;
+        if transcript.is_finalized() {
+            return Err(RunAnalyzeSegmentsError::Finalized(transcript_id));
+        }
 
         let total = u32::try_from(transcript.segments().len())
             .expect("a book has far fewer than u32::MAX segments");
@@ -345,7 +355,22 @@ where
                 .get(segment.render.clip)
                 .await?
                 .ok_or(RunAnalyzeSegmentsError::ClipMissing(segment.render.clip))?;
-            let findings = self.processor.probe(&handle).await?;
+            // A segment's recorded duration comes from the engine, not from
+            // counting the clip's samples, so a finding that ends at the
+            // clip's last frame can overshoot it by a millisecond and fail
+            // `Analysis::new`'s bounds check. Clamp to the recorded duration,
+            // dropping any finding that becomes empty.
+            let limit = segment.render.duration;
+            let findings: Vec<Finding> = self
+                .processor
+                .probe(&handle)
+                .await?
+                .into_iter()
+                .filter_map(|finding| {
+                    let range = finding.range.start.min(limit)..finding.range.end.min(limit);
+                    (range.start < range.end).then_some(Finding { range, ..finding })
+                })
+                .collect();
             if !findings.is_empty() {
                 flagged.push(SegmentAnalysis {
                     segment: segment.id,
@@ -372,7 +397,10 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use domain::{
+        analysis::{Finding, IssueKind},
         duration::Millis,
         ids::{BookId, ChapterIdx, ClipRef, EngineId, JobId, SegmentId, TranscriptId, VoiceId},
         job::{Job, JobKind, JobState},
@@ -427,6 +455,13 @@ mod tests {
             self.inner.find_by_book(book).await
         }
 
+        async fn list_summaries(
+            &self,
+        ) -> Result<Vec<crate::ports::persistence::TranscriptSummary>, TranscriptRepositoryError>
+        {
+            self.inner.list_summaries().await
+        }
+
         async fn delete(&self, id: TranscriptId) -> Result<(), TranscriptRepositoryError> {
             self.inner.delete(id).await
         }
@@ -438,6 +473,8 @@ mod tests {
             chapter: ChapterIdx::new(0),
             speaker: SpeakerRef::Narrator,
             text: "Hello, world!".to_owned(),
+            marks: domain::markup::Marks::none(),
+            spoken: None,
             render: Rendered {
                 voice: VoiceId::parse("en-US-Jenny").unwrap(),
                 utterance: Utterance::plain("Hello, world!"),
@@ -524,6 +561,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_refuses_a_finalized_transcript() {
+        let transcripts = InMemoryTranscriptRepository::default();
+        let clips = InMemoryClipStore::default();
+        let processor = FakeAudioProcessor::default();
+        let analyses = InMemoryAnalysisRepository::default();
+        let jobs = InMemoryJobRepository::default();
+
+        let transcript_id = TranscriptId::from_uuid(Uuid::nil());
+        let mut transcript =
+            one_segment_transcript(transcript_id, ClipRef::from_uuid(Uuid::from_u128(1)));
+        transcript.mark_finalized();
+        transcripts.seed(transcript);
+
+        let job_id = JobId::from_uuid(Uuid::nil());
+        jobs.save(&Job::new(job_id, JobKind::AnalyzeSegments))
+            .await
+            .unwrap();
+
+        let err = RunAnalyzeSegments::new(&transcripts, &clips, &processor, &analyses, &jobs)
+            .run(job_id, transcript_id)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RunAnalyzeSegmentsError::Finalized(id) if id == transcript_id));
+        assert!(matches!(
+            jobs.get(job_id).await.unwrap().unwrap().state(),
+            JobState::Failed { .. }
+        ));
+    }
+
+    #[tokio::test]
     async fn run_persists_an_empty_analysis_when_nothing_is_flagged() {
         let transcripts = InMemoryTranscriptRepository::default();
         let clips = InMemoryClipStore::default();
@@ -550,6 +617,48 @@ mod tests {
         assert_eq!(
             jobs.get(job_id).await.unwrap().unwrap().state(),
             &JobState::Succeeded
+        );
+    }
+
+    #[tokio::test]
+    async fn run_clamps_findings_to_the_segments_recorded_duration() {
+        let transcripts = InMemoryTranscriptRepository::default();
+        let clips = InMemoryClipStore::default();
+        let analyses = InMemoryAnalysisRepository::default();
+        let jobs = InMemoryJobRepository::default();
+
+        let transcript_id = TranscriptId::from_uuid(Uuid::nil());
+        let clip = ClipRef::from_uuid(Uuid::from_u128(1));
+        clips.seed(clip, "clip-0".to_owned());
+        transcripts.seed(one_segment_transcript(transcript_id, clip));
+
+        // The segment lasts 1000 ms; the finding ends 5 ms past that.
+        let processor = FakeAudioProcessor::new(BTreeMap::from([(
+            "clip-0".to_owned(),
+            vec![Finding {
+                range: Millis::new(400)..Millis::new(1005),
+                kind: IssueKind::NoiseArtifact,
+            }],
+        )]));
+
+        let job_id = JobId::from_uuid(Uuid::nil());
+        jobs.save(&Job::new(job_id, JobKind::AnalyzeSegments))
+            .await
+            .unwrap();
+
+        let computed = RunAnalyzeSegments::new(&transcripts, &clips, &processor, &analyses, &jobs)
+            .run(job_id, transcript_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            jobs.get(job_id).await.unwrap().unwrap().state(),
+            &JobState::Succeeded
+        );
+        assert_eq!(computed.flagged().len(), 1);
+        assert_eq!(
+            computed.flagged()[0].findings[0].range,
+            Millis::new(400)..Millis::new(1000)
         );
     }
 

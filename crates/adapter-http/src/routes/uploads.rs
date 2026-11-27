@@ -4,7 +4,7 @@
 //! picker (security sandboxing), so the UI instead uploads the file's
 //! bytes here; this handler writes them under `AppState::uploads_dir` and
 //! hands back the resulting path, which the UI then passes straight into
-//! `POST /jobs`'s existing `ExtractionSource::Epub`/`Folder { path }` —
+//! `POST /jobs`'s existing `ExtractionSource::Epub`/`Ao3`/`Folder { path }` —
 //! `app`/`adapter-extract` are unchanged, since they already only ever
 //! needed *a* path, never where it came from.
 //!
@@ -24,9 +24,9 @@ use crate::{error::ApiError, state::AppState};
 
 #[derive(Serialize)]
 pub struct UploadDto {
-    /// The server-side path to hand back into `ExtractionSource::Epub`
+    /// The server-side path to hand back into `ExtractionSource::Epub`/`Ao3`
     /// (a file) or `ExtractionSource::Folder` (a directory), depending on
-    /// which `kind` was uploaded.
+    /// which `kind` (`"epub"`, `"ao3"`, or `"folder"`) was uploaded.
     pub path: String,
 }
 
@@ -75,14 +75,14 @@ fn resolve_relative(root: &Path, relative: &str) -> Result<PathBuf, ApiError> {
 }
 
 /// `POST /uploads` — a `multipart/form-data` body with a `kind` field
-/// (`"epub"` or `"folder"`) and either one `file` field (epub) or one or
+/// (`"epub"`, `"ao3"`, or `"folder"`) and either one `file` field (epub, ao3) or one or
 /// more `files` fields, each named by its relative path (folder).
 pub async fn create_upload(
     State(state): State<AppState>,
     mut multipart: Multipart,
 ) -> Result<Json<UploadDto>, ApiError> {
     let mut kind: Option<String> = None;
-    let mut epub_file: Option<(String, axum::body::Bytes)> = None;
+    let mut single_file: Option<(String, axum::body::Bytes)> = None;
     let mut folder_files: Vec<(String, axum::body::Bytes)> = Vec::new();
 
     while let Some(field) = multipart
@@ -108,7 +108,7 @@ pub async fn create_upload(
                     .bytes()
                     .await
                     .map_err(|e| ApiError::bad_request(e.to_string()))?;
-                epub_file = Some((filename, bytes));
+                single_file = Some((filename, bytes));
             }
             Some("files") => {
                 let filename = field
@@ -129,9 +129,9 @@ pub async fn create_upload(
     let upload_root = state.uploads_dir.join(uuid::Uuid::new_v4().to_string());
 
     let path = match kind.as_str() {
-        "epub" => {
+        "epub" | "ao3" => {
             let (filename, bytes) =
-                epub_file.ok_or_else(|| ApiError::bad_request("no epub file uploaded"))?;
+                single_file.ok_or_else(|| ApiError::bad_request("no file uploaded"))?;
             let name = sanitize_component(&filename)?;
             tokio::fs::create_dir_all(&upload_root)
                 .await

@@ -14,6 +14,8 @@ use domain::{
     engine::Capability,
     generation::GenerateParams,
     ids::{BookId, ClipRef, DictId, EngineId, JobId, SeriesId, SpeakerId, TranscriptId, VoiceId},
+    publication::{LibraryEntry, LibraryLink, Placement, PublishParams},
+    regeneration::RegenerateParams,
     utterances::Utterance,
 };
 use uuid::Uuid;
@@ -21,17 +23,22 @@ use uuid::Uuid;
 use crate::ports::{
     engine::{EngineRegistry, TtsEngine, TtsEngineError, VoiceCatalog, VoiceCatalogError},
     jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError},
+    library::{
+        LibraryCatalog, LibraryCatalogError, LibraryEbook, LibraryPublisher, LibraryPublisherError,
+    },
     media::{
         AudioProcessor, AudioProcessorError, ClipStore, ClipStoreError, M4bWriter, M4bWriterError,
-        VoiceSampleStore, VoiceSampleStoreError,
+        MuxClip, MuxControl, MuxProgress, VoiceSampleStore, VoiceSampleStoreError,
     },
     persistence::{
         AnalysisRepository, AnalysisRepositoryError, AttributionRepository,
-        AttributionRepositoryError, BookRepository, BookRepositoryError, CastingRepository,
-        CastingRepositoryError, FinalizedAudioRepository, FinalizedAudioRepositoryError,
-        PronunciationDictRepository, PronunciationDictRepositoryError, ReviewRepository,
-        ReviewRepositoryError, SeriesRepository, SeriesRepositoryError, SpeakerRepository,
-        SpeakerRepositoryError, TranscriptRepository, TranscriptRepositoryError,
+        AttributionRepositoryError, BookOverview, BookOverviews, BookOverviewsError,
+        BookRepository, BookRepositoryError, CastingRepository, CastingRepositoryError,
+        FinalizedAudioRepository, FinalizedAudioRepositoryError, LibraryEntryRepository,
+        LibraryEntryRepositoryError, Page, PageRequest, PronunciationDictRepository,
+        PronunciationDictRepositoryError, ReviewRepository, ReviewRepositoryError,
+        SeriesRepository, SeriesRepositoryError, SpeakerRepository, SpeakerRepositoryError,
+        TranscriptRepository, TranscriptRepositoryError,
     },
     system::IdGenerator,
 };
@@ -606,13 +613,20 @@ impl VoiceCatalog for InMemoryVoiceCatalog {
     }
 }
 
+/// A stored job with its `created`/`finished` stamps.
+type StoredJob = (domain::job::Job, Option<u64>, Option<u64>);
+
 /// An in-memory [`JobRepository`], for use-case tests.
+///
+/// Stamps times with a counter instead of a clock: it starts at 1 and
+/// increments on every `save`, so later saves get larger "times".
 ///
 /// Call [`Self::fail_next`] to make the *next* call to any method return
 /// [`JobRepositoryError`] instead of touching the map.
 #[derive(Debug, Default)]
 pub struct InMemoryJobRepository {
-    jobs: Mutex<BTreeMap<JobId, domain::job::Job>>,
+    jobs: Mutex<BTreeMap<JobId, StoredJob>>,
+    tick: Mutex<u64>,
     fail_next: Mutex<bool>,
 }
 
@@ -644,7 +658,25 @@ impl JobRepository for InMemoryJobRepository {
         if let Some(err) = self.take_failure() {
             return Err(err);
         }
-        self.jobs.lock().unwrap().insert(job.id(), job.clone());
+        let now = {
+            let mut tick = self.tick.lock().unwrap();
+            *tick += 1;
+            *tick
+        };
+        let finished = matches!(
+            job.state(),
+            domain::job::JobState::Succeeded
+                | domain::job::JobState::Failed { .. }
+                | domain::job::JobState::Cancelled
+        );
+        let mut jobs = self.jobs.lock().unwrap();
+        let entry = jobs
+            .entry(job.id())
+            .or_insert_with(|| (job.clone(), Some(now), None));
+        entry.0 = job.clone();
+        if finished && entry.2.is_none() {
+            entry.2 = Some(now);
+        }
         Ok(())
     }
 
@@ -652,14 +684,32 @@ impl JobRepository for InMemoryJobRepository {
         if let Some(err) = self.take_failure() {
             return Err(err);
         }
-        Ok(self.jobs.lock().unwrap().get(&id).cloned())
+        Ok(self.jobs.lock().unwrap().get(&id).map(|e| e.0.clone()))
     }
 
-    async fn list(&self) -> Result<Vec<domain::job::Job>, JobRepositoryError> {
+    async fn list(&self) -> Result<Vec<crate::ports::jobs::JobRecord>, JobRepositoryError> {
         if let Some(err) = self.take_failure() {
             return Err(err);
         }
-        Ok(self.jobs.lock().unwrap().values().cloned().collect())
+        Ok(self
+            .jobs
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(job, created, finished)| crate::ports::jobs::JobRecord {
+                job: job.clone(),
+                created_ms: *created,
+                finished_ms: *finished,
+            })
+            .collect())
+    }
+
+    async fn delete(&self, id: JobId) -> Result<(), JobRepositoryError> {
+        if let Some(err) = self.take_failure() {
+            return Err(err);
+        }
+        self.jobs.lock().unwrap().remove(&id);
+        Ok(())
     }
 }
 
@@ -678,6 +728,8 @@ pub struct InMemoryJobQueue {
     analyze_segments: Mutex<BTreeMap<JobId, TranscriptId>>,
     finalize_audiobook: Mutex<BTreeMap<JobId, TranscriptId>>,
     generate_sample: Mutex<BTreeMap<JobId, (EngineId, VoiceId)>>,
+    regenerate_segments: Mutex<BTreeMap<JobId, RegenerateParams>>,
+    publish_audiobook: Mutex<BTreeMap<JobId, PublishParams>>,
     fail_next: Mutex<bool>,
 }
 
@@ -752,6 +804,26 @@ impl InMemoryJobQueue {
     #[must_use]
     pub fn generate_sample_params(&self, id: JobId) -> Option<(EngineId, VoiceId)> {
         self.generate_sample.lock().unwrap().get(&id).cloned()
+    }
+
+    /// Returns the params [`JobQueue::enqueue_regenerate_segments`] was
+    /// called with for `id`, if any.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn regenerate_segments_params(&self, id: JobId) -> Option<RegenerateParams> {
+        self.regenerate_segments.lock().unwrap().get(&id).cloned()
+    }
+
+    /// Returns the params [`JobQueue::enqueue_publish_audiobook`] was
+    /// called with for `id`, if any.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn publish_audiobook_params(&self, id: JobId) -> Option<PublishParams> {
+        self.publish_audiobook.lock().unwrap().get(&id).cloned()
     }
 
     /// Makes the next call to [`JobQueue::cancel`] or any `enqueue_*`
@@ -859,6 +931,30 @@ impl JobQueue for InMemoryJobQueue {
         Ok(())
     }
 
+    async fn enqueue_regenerate_segments(
+        &self,
+        job: JobId,
+        params: RegenerateParams,
+    ) -> Result<(), JobQueueError> {
+        if let Some(err) = self.take_failure() {
+            return Err(err);
+        }
+        self.regenerate_segments.lock().unwrap().insert(job, params);
+        Ok(())
+    }
+
+    async fn enqueue_publish_audiobook(
+        &self,
+        job: JobId,
+        params: PublishParams,
+    ) -> Result<(), JobQueueError> {
+        if let Some(err) = self.take_failure() {
+            return Err(err);
+        }
+        self.publish_audiobook.lock().unwrap().insert(job, params);
+        Ok(())
+    }
+
     async fn cancel(&self, id: JobId) -> Result<(), JobQueueError> {
         if let Some(err) = self.take_failure() {
             return Err(err);
@@ -951,6 +1047,21 @@ impl TranscriptRepository for InMemoryTranscriptRepository {
             .values()
             .filter(|t| t.book() == book)
             .cloned()
+            .collect())
+    }
+
+    async fn list_summaries(
+        &self,
+    ) -> Result<Vec<crate::ports::persistence::TranscriptSummary>, TranscriptRepositoryError> {
+        if let Some(err) = self.take_failure() {
+            return Err(err);
+        }
+        Ok(self
+            .transcripts
+            .lock()
+            .unwrap()
+            .values()
+            .map(Into::into)
             .collect())
     }
 
@@ -1118,6 +1229,101 @@ impl FinalizedAudioRepository for InMemoryFinalizedAudioRepository {
     }
 }
 
+/// An in-memory [`BookOverviews`]: pages over the overviews it was built
+/// with, in the port's order (title ignoring case, then id).
+#[derive(Debug, Default)]
+pub struct InMemoryBookOverviews {
+    overviews: Vec<BookOverview>,
+}
+
+impl InMemoryBookOverviews {
+    /// Creates a listing of `overviews`, in any order.
+    #[must_use]
+    pub fn new(mut overviews: Vec<BookOverview>) -> Self {
+        overviews.sort_by_cached_key(|o| (o.title.to_lowercase(), o.id));
+        Self { overviews }
+    }
+}
+
+impl BookOverviews for InMemoryBookOverviews {
+    async fn list(&self, page: PageRequest) -> Result<Page<BookOverview>, BookOverviewsError> {
+        let skip = usize::try_from(page.offset()).unwrap_or(usize::MAX);
+        let take = usize::try_from(page.size.get()).unwrap_or(usize::MAX);
+        Ok(Page {
+            items: self
+                .overviews
+                .iter()
+                .skip(skip)
+                .take(take)
+                .cloned()
+                .collect(),
+            total: self.overviews.len() as u64,
+        })
+    }
+}
+
+/// An in-memory [`LibraryEntryRepository`], for use-case tests.
+/// [`Self::seed`] is a convenience for tests that don't care about going
+/// through [`Self::save`].
+#[derive(Debug, Default)]
+pub struct InMemoryLibraryEntryRepository {
+    entries: Mutex<BTreeMap<BookId, LibraryEntry>>,
+    links: Mutex<BTreeMap<BookId, LibraryLink>>,
+}
+
+impl InMemoryLibraryEntryRepository {
+    /// Seeds the repository with `link`, keyed by [`LibraryLink::book`].
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    pub fn seed_link(&self, link: LibraryLink) {
+        self.links.lock().unwrap().insert(link.book(), link);
+    }
+
+    /// Seeds the repository with `entry`, keyed by [`LibraryEntry::book`].
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    pub fn seed(&self, entry: LibraryEntry) {
+        self.entries.lock().unwrap().insert(entry.book(), entry);
+    }
+}
+
+impl LibraryEntryRepository for InMemoryLibraryEntryRepository {
+    async fn save_link(&self, link: &LibraryLink) -> Result<(), LibraryEntryRepositoryError> {
+        self.links.lock().unwrap().insert(link.book(), link.clone());
+        Ok(())
+    }
+
+    async fn get_link(
+        &self,
+        book: BookId,
+    ) -> Result<Option<LibraryLink>, LibraryEntryRepositoryError> {
+        Ok(self.links.lock().unwrap().get(&book).cloned())
+    }
+
+    async fn list_links(&self) -> Result<Vec<LibraryLink>, LibraryEntryRepositoryError> {
+        Ok(self.links.lock().unwrap().values().cloned().collect())
+    }
+
+    async fn save(&self, entry: &LibraryEntry) -> Result<(), LibraryEntryRepositoryError> {
+        self.entries
+            .lock()
+            .unwrap()
+            .insert(entry.book(), entry.clone());
+        Ok(())
+    }
+
+    async fn get(&self, book: BookId) -> Result<Option<LibraryEntry>, LibraryEntryRepositoryError> {
+        Ok(self.entries.lock().unwrap().get(&book).cloned())
+    }
+
+    async fn delete(&self, book: BookId) -> Result<(), LibraryEntryRepositoryError> {
+        self.entries.lock().unwrap().remove(&book);
+        Ok(())
+    }
+}
+
 /// An in-memory [`ClipStore`], for use-case tests. [`Self::seed`] is a
 /// convenience for tests that don't care about going through
 /// [`ClipStore::reserve`].
@@ -1173,6 +1379,14 @@ impl ClipStore for InMemoryClipStore {
         let handle = format!("clip://{clip}");
         self.clips.lock().unwrap().insert(clip, handle.clone());
         Ok(handle)
+    }
+
+    async fn delete(&self, clip: ClipRef) -> Result<(), ClipStoreError> {
+        if let Some(err) = self.take_failure() {
+            return Err(err);
+        }
+        self.clips.lock().unwrap().remove(&clip);
+        Ok(())
     }
 }
 
@@ -1531,7 +1745,8 @@ impl crate::ports::extraction::SpeakerDetector for FakeSpeakerDetector {
 /// given (via [`Self::last_write`]) and returns a deterministic handle
 /// (`"m4b://{transcript}"`) without actually muxing anything — the real
 /// ffmpeg-backed implementation lives in `adapter-media`, tested there
-/// against the real binary.
+/// against the real binary. Reports progress one clip at a time, and stops
+/// (returning `None`) as soon as it is told to.
 ///
 /// Call [`Self::fail_next`] to make the next [`M4bWriter::write`] call
 /// return [`M4bWriterError`] instead of succeeding.
@@ -1542,8 +1757,8 @@ pub struct FakeM4bWriter {
 }
 
 impl FakeM4bWriter {
-    /// Returns the `(transcript, clips)` the most recent [`M4bWriter::write`]
-    /// call was given, if any.
+    /// Returns the `(transcript, clip handles)` the most recent
+    /// [`M4bWriter::write`] call was given, if any.
     ///
     /// # Panics
     /// If the internal lock is poisoned.
@@ -1560,6 +1775,10 @@ impl FakeM4bWriter {
     pub fn fail_next(&self) {
         *self.fail_next.lock().unwrap() = true;
     }
+
+    fn take_failure(&self) -> bool {
+        std::mem::take(&mut *self.fail_next.lock().unwrap())
+    }
 }
 
 impl M4bWriter for FakeM4bWriter {
@@ -1567,16 +1786,249 @@ impl M4bWriter for FakeM4bWriter {
         &self,
         transcript: TranscriptId,
         _spec: &domain::m4b::M4bSpec,
-        clips: &[String],
-    ) -> Result<String, M4bWriterError> {
-        let mut flag = self.fail_next.lock().unwrap();
-        if *flag {
-            *flag = false;
+        clips: &[MuxClip],
+        progress: &dyn MuxProgress,
+    ) -> Result<Option<String>, M4bWriterError> {
+        if self.take_failure() {
             return Err(M4bWriterError(
                 std::io::Error::other("simulated writer failure").into(),
             ));
         }
-        *self.last_write.lock().unwrap() = Some((transcript, clips.to_vec()));
-        Ok(format!("m4b://{transcript}"))
+        for count in 1..=clips.len() {
+            if progress.clips_encoded(count).await == MuxControl::Stop {
+                return Ok(None);
+            }
+        }
+        for count in 1..=clips.len() {
+            if progress.clips_written(count).await == MuxControl::Stop {
+                return Ok(None);
+            }
+        }
+        let handles = clips.iter().map(|clip| clip.handle.clone()).collect();
+        *self.last_write.lock().unwrap() = Some((transcript, handles));
+        Ok(Some(format!("m4b://{transcript}")))
+    }
+}
+
+/// A fake [`LibraryPublisher`]: records what it was asked to do and returns
+/// deterministic handles without touching any file or server — the real
+/// implementation lives in `adapter-audiobookshelf`, tested there.
+///
+/// - [`LibraryPublisher::upload`] returns `"library://{author}/{title}"` for
+///   a new placement and `"library://work/{work}/{title}"` for an existing
+///   work, and records `(audio, placement)` ([`Self::uploaded`]).
+/// - [`LibraryPublisher::download`] returns `"fetched:{published}"`.
+/// - [`LibraryPublisher::retrieve`] records `(published, destination)`
+///   ([`Self::retrieved`]).
+/// - [`LibraryPublisher::remove`] records the handle ([`Self::removed`]).
+/// - [`LibraryPublisher::discard`] records the handle ([`Self::discarded`]).
+///
+/// Call [`Self::fail_next`] to make the next [`LibraryPublisher::upload`]
+/// call return [`LibraryPublisherError`] instead of succeeding.
+#[derive(Debug, Default)]
+pub struct FakeLibraryPublisher {
+    uploaded: Mutex<Vec<(String, Placement)>>,
+    retrieved: Mutex<Vec<(String, String)>>,
+    removed: Mutex<Vec<String>>,
+    discarded: Mutex<Vec<String>>,
+    fail_next: Mutex<bool>,
+}
+
+impl FakeLibraryPublisher {
+    /// Returns every `(audio, placement)` [`LibraryPublisher::upload`] was
+    /// called with, in order.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn uploaded(&self) -> Vec<(String, Placement)> {
+        self.uploaded.lock().unwrap().clone()
+    }
+
+    /// Returns every `(published, destination)` [`LibraryPublisher::retrieve`]
+    /// was called with, in order.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn retrieved(&self) -> Vec<(String, String)> {
+        self.retrieved.lock().unwrap().clone()
+    }
+
+    /// Returns every handle [`LibraryPublisher::remove`] was called with,
+    /// in order.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn removed(&self) -> Vec<String> {
+        self.removed.lock().unwrap().clone()
+    }
+
+    /// Returns every handle [`LibraryPublisher::discard`] was called with,
+    /// in order.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn discarded(&self) -> Vec<String> {
+        self.discarded.lock().unwrap().clone()
+    }
+
+    /// Makes the next [`LibraryPublisher::upload`] call on `self` return
+    /// [`LibraryPublisherError`] instead of succeeding.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    pub fn fail_next(&self) {
+        *self.fail_next.lock().unwrap() = true;
+    }
+
+    fn take_failure(&self) -> bool {
+        std::mem::take(&mut *self.fail_next.lock().unwrap())
+    }
+}
+
+impl LibraryPublisher for FakeLibraryPublisher {
+    async fn upload(
+        &self,
+        audio: &str,
+        placement: &Placement,
+    ) -> Result<String, LibraryPublisherError> {
+        if self.take_failure() {
+            return Err(LibraryPublisherError(
+                std::io::Error::other("simulated publisher failure").into(),
+            ));
+        }
+        self.uploaded
+            .lock()
+            .unwrap()
+            .push((audio.to_owned(), placement.clone()));
+        Ok(match placement {
+            Placement::New(location) => {
+                format!("library://{}/{}", location.author(), location.title())
+            }
+            Placement::Existing { work, title } => format!("library://work/{work}/{title}"),
+        })
+    }
+
+    async fn download(&self, published: &str) -> Result<String, LibraryPublisherError> {
+        Ok(format!("fetched:{published}"))
+    }
+
+    async fn retrieve(
+        &self,
+        published: &str,
+        destination: &str,
+    ) -> Result<(), LibraryPublisherError> {
+        self.retrieved
+            .lock()
+            .unwrap()
+            .push((published.to_owned(), destination.to_owned()));
+        Ok(())
+    }
+
+    async fn remove(&self, published: &str) -> Result<(), LibraryPublisherError> {
+        self.removed.lock().unwrap().push(published.to_owned());
+        Ok(())
+    }
+
+    async fn discard(&self, audio: &str) -> Result<(), LibraryPublisherError> {
+        self.discarded.lock().unwrap().push(audio.to_owned());
+        Ok(())
+    }
+}
+
+/// A fake [`LibraryCatalog`]: lists the ebooks it was built with, and
+/// records every `(item, destination)` [`LibraryCatalog::fetch_ebook`] was
+/// asked for ([`Self::fetched`]) without writing any file. Fetching an id it
+/// doesn't list fails, as a real library would.
+#[derive(Debug, Default)]
+pub struct FakeLibraryCatalog {
+    ebooks: Vec<LibraryEbook>,
+    fetched: Mutex<Vec<(String, String)>>,
+}
+
+impl FakeLibraryCatalog {
+    /// Creates a fake catalog holding `ebooks`.
+    #[must_use]
+    pub const fn new(ebooks: Vec<LibraryEbook>) -> Self {
+        Self {
+            ebooks,
+            fetched: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Returns every `(item, destination)` [`LibraryCatalog::fetch_ebook`]
+    /// succeeded for, in order.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn fetched(&self) -> Vec<(String, String)> {
+        self.fetched.lock().unwrap().clone()
+    }
+}
+
+impl LibraryCatalog for FakeLibraryCatalog {
+    async fn ebooks_without_audio(&self) -> Result<Vec<LibraryEbook>, LibraryCatalogError> {
+        Ok(self.ebooks.clone())
+    }
+
+    async fn fetch_ebook(&self, item: &str, destination: &str) -> Result<(), LibraryCatalogError> {
+        if !self.ebooks.iter().any(|e| e.id == item) {
+            return Err(LibraryCatalogError(
+                std::io::Error::other(format!("no ebook {item} in the fake library")).into(),
+            ));
+        }
+        self.fetched
+            .lock()
+            .unwrap()
+            .push((item.to_owned(), destination.to_owned()));
+        Ok(())
+    }
+}
+
+/// A [`MuxProgress`] that records every count it is given and always
+/// answers [`MuxControl::Continue`] — for driving an [`M4bWriter`] directly
+/// in a test.
+#[derive(Debug, Default)]
+pub struct RecordingMuxProgress {
+    encoded: Mutex<Vec<usize>>,
+    written: Mutex<Vec<usize>>,
+}
+
+impl RecordingMuxProgress {
+    /// Every [`MuxProgress::clips_encoded`] count so far, in the order
+    /// reported.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn encoded(&self) -> Vec<usize> {
+        self.encoded.lock().unwrap().clone()
+    }
+
+    /// Every [`MuxProgress::clips_written`] count so far, in the order
+    /// reported.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn written(&self) -> Vec<usize> {
+        self.written.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl MuxProgress for RecordingMuxProgress {
+    async fn clips_encoded(&self, count: usize) -> MuxControl {
+        self.encoded.lock().unwrap().push(count);
+        MuxControl::Continue
+    }
+
+    async fn clips_written(&self, count: usize) -> MuxControl {
+        self.written.lock().unwrap().push(count);
+        MuxControl::Continue
     }
 }

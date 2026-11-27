@@ -12,6 +12,7 @@ Everything long-running is a **job** executed by a worker; REST returns
 | Jobs (worker-executed) | `ExtractBook`, `ExtractSpeakers`, `GenerateAudiobook`, `AnalyzeSegments`, `RegenerateSegments`, `CleanSegments`, `FinalizeAudiobook` |
 | Job control | `GetJob`, `ListJobs`, `CancelJob` |
 | Library | `GetBook`, `ListBooks`, series CRUD, `AddToSeries`, `Reorder` |
+| Audiobook library import | `ListLibraryEbooks`, `StartImportLibraryEbook` (fetch, then an ordinary `ExtractBook` job) |
 | Speakers | `ListSpeakers`, `RegisterSpeaker`, `LinkAlias`, `RenameSpeaker`, `MergeSpeakers`, `GetAttribution` |
 | Narration config | pronunciation dict CRUD, `ListEngines`, `ListVoices`, `RefreshVoices`, `AssignVoice`/`UnassignVoice`/`GetCasting` |
 | Audit | `GetTranscript` (segments with computed starts), `GetClip`, `GetAnalysis`, `GetFinalizedAudio`, `GetReviewStatus`, `SetReviewStatus` |
@@ -23,7 +24,7 @@ like an HTTP handler: use cases don't know who invoked them.
 ## Domain model
 
 **Book** **[done]**: id, title, author, `BookSource` (data only: `Folder |
-Epub | Url`), `Vec<Chapter>`. "Already extracted text" is just an existing
+Epub | Ao3 | Url`), `Vec<Chapter>`. "Already extracted text" is just an existing
 `Book`. A book needs a non-empty title and at least one chapter; a chapter
 needs a non-empty body (title is optional).
 
@@ -72,8 +73,9 @@ durations. `replace_render` swaps one segment's audio, returns the old render,
 and bumps `revision`.
 
 **Segment**: id (= position), chapter, speaker, original `text` (what an auditor
-reads), and `Rendered { voice, utterance, clip, duration }`. Clips are
-immutable, addressed by `ClipRef`.
+reads), `spoken: Option<String>` (a spoken-only override of `text`; `None`
+means `text` is spoken), and `Rendered { voice, utterance, clip, duration }`.
+Clips are immutable, addressed by `ClipRef`.
 
 **SegmentDraft** **[done]** (`segment(book, attribution, limits)`'s output,
 pure, infallible): `{ chapter, speaker: Option<SpeakerLabel>, text }` — a
@@ -114,6 +116,24 @@ up each chapter's title by position in a `&[Chapter]` slice (missing/
 out-of-range just means no title, not an error); only the ffmpeg call that
 turns a spec into an actual m4b file is I/O, and that lives in `adapter-media`.
 
+**Library entry** **[done]**: `LibraryEntry { book, transcript, handle }`,
+which transcript of a book is in the audiobook library and the library's opaque
+handle for it. Stored per book, so a book can never have two transcripts in the
+library. `LibraryEntry::new` trims the handle and rejects an empty one;
+`holds(transcript)` says whether a given transcript is the one in the library.
+`plan_publication` takes the book's entry and turns it into the
+`AlreadyInLibrary` / `OtherInLibrary` preflight problems, or a `replaces()` on
+the plan.
+
+**Library link** **[done]**: `LibraryLink { book, work }`, the work in the
+audiobook library that a book is the same work as (the library already holds
+its ebook, say). `work` is opaque, like `LibraryEntry::handle`: the library
+adapter's own reference. Stored per book, so a book is linked to at most one
+work; independent of `LibraryEntry` (taking audio out of the library leaves
+the link). `plan_publication` turns it into the plan's `Placement`:
+`Existing { work, title }` for a linked book, `New(ShelfLocation)` otherwise.
+One or the other, so a linked book cannot also be filed by its own details.
+
 **Analysis** **[done]**: `transcript: TranscriptId`, `revision` (the
 transcript revision it was computed against — stale, via `is_stale_for`,
 once that moves, the same idea as `FinalizedAudio`'s staleness), `flagged:
@@ -139,6 +159,14 @@ explicit decisions are persisted, nothing defaults to "ok"). Unlike
 already-rendered `Transcript`, so a review entry never needs to be
 invalidated out from under the segment it describes.
 
+**Markup** **[done]**: inline formatting kept *beside* text, never in it.
+`TextStyle::{Italic, Bold, Strikethrough}`; `StyleSpan { range: Range<usize>,
+style }` is a byte range; `Marks` is a validated list of them (sorted by
+start, none empty, no two of the same style overlapping; different styles may
+overlap or nest, so bold italic works). `Marks::fits(text)` checks bounds and
+char boundaries. `Chapter` (`Chapter::with_marks`) and `Segment` carry
+`Marks`; `Utterance` does not, so nothing reaches a TTS engine.
+
 ## Pure logic (domain, no mocks needed)
 
 `Lexicon::{compile, apply}` [done]; `Transcript::{new, timeline, replace_render}`
@@ -147,7 +175,8 @@ transitions [done]; `Analysis::new` [done]; `Attribution::new` [done];
 `FinalizedAudio::new` [done]; `plan_generation(params, ctx) -> Result<Plan,
 Vec<Problem>>` [done] (returns *all* problems); `segment(book, attribution,
 limits)` [done]; `Speaker::{rename, absorb}` [done]; `Series::{rename,
-add_book, reorder}` [done]; `text::canonicalize` [done]. The domain model's
+add_book, reorder}` [done]; `text::canonicalize` [done];
+`plan_regeneration(params, transcript)` [done]. The domain model's
 entire pure-logic roadmap is now complete — these last few items were added
 while building the `app` layer, once a use case actually needed them, rather
 than guessed at up front.
@@ -183,18 +212,20 @@ than guessed at up front.
 - Retries are per segment. Each finished clip is persisted so a crash/cancel
   resumes at segment granularity. Concurrency is bounded (config).
 - Cancellation via `tokio_util::sync::CancellationToken`.
-- Regeneration: `RegenerateParams { transcript, segments, voice_overrides }`.
+- Regeneration **[done]**: `RegenerateParams { transcript, targets:
+  BTreeMap<SegmentId, Option<VoiceId>> }`.
   Default voice = the segment's recorded voice; same engine only. Pronunciation
   always uses the *current* dicts.
 
 ## Ports (traits in `app`)
 
 `BookExtractor`, `SpeakerDetector`, `TtsEngine` (+ `EngineRegistry`),
-`VoiceCatalog` (cache over engine voice lists), `AudioProcessor` (probe, clean),
+`VoiceCatalog` (cache over engine voice lists), `AudioProcessor` (probe, clean; `probe` is `adapter-media`'s `PcmClipAnalyzer`),
 `M4bWriter`, `ClipStore`, repositories (Book, Series, Speaker, Attribution,
-Casting, PronunciationDict, Transcript, FinalizedAudio, Analysis, Review),
+Casting, PronunciationDict, Transcript, FinalizedAudio, Analysis, Review,
+LibraryEntry), `BookOverviews` (the paged, read-only books listing),
 `JobRepository`,
-`JobQueue`, `ProgressSink`, plus ports for time and id generation.
+`JobQueue`, `LibraryPublisher`, `LibraryCatalog`, `ProgressSink`, plus ports for time and id generation.
 
 `TtsEngine` accepts text of arbitrary length — any chunking needed to fit an
 underlying model's token limit is internal to that adapter and invisible to
@@ -206,7 +237,8 @@ engine capability.
 
 See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
 `adapter-store`, `adapter-extract`, `adapter-media`, `adapter-tts-<engine>`,
-`adapter-speakers`, `adapter-http`, `adapter-worker`, `bin`.
+`adapter-speakers`, `adapter-audiobookshelf`, `adapter-http`,
+`adapter-worker`, `bin`.
 
 ## Decisions
 
@@ -222,8 +254,10 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
 - `Lexicon::compile` is infallible (precedence resolves all conflicts).
 - Durations are integer milliseconds; starts are derived.
 - Engine is tied to the transcript; overrides must use the same engine.
-- Per-segment clips are the source of truth; the m4b is derived and versioned
-  by transcript `revision`.
+- Per-segment clips are the source of truth *until finalize*; the m4b is
+  derived and versioned by transcript `revision`. Finalizing hands that
+  role to the m4b and deletes the clips — see "Finalizing ends editing"
+  below, which supersedes this entry's original unconditional form.
 - Attribution stores raw labels, resolved to global speakers at plan time.
 - `BookSource` carries no payload (unit variants only): the real provenance
   (a path, a URL) belongs to `adapter-extract`, not `domain`; it only records
@@ -255,7 +289,8 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
   spectral-centroid-confirm / duration-gate pipeline). `DeadAir` needs its
   own, simpler detector (energy/silence-run based) when `AudioProcessor`'s
   concrete adapter gets built — not designed yet, just confirmed as in
-  scope rather than dropped.
+  scope rather than dropped. Both detectors are now built; see "Audio
+  analysis is real" below.
 - **`FinalizeAudiobook` splices rather than rebuilds.** It's a
   once-per-edit-session job, run after a batch of `RegenerateSegments`/
   `CleanSegments` edits has landed — not something that fires after every
@@ -367,6 +402,8 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
   yet: no current domain type takes a timestamp (`Job` has no `created_at`),
   so there's no consumer to design it around. Build it when a use case
   actually needs one.
+  Job history (timestamps on jobs) didn't need one either: the job store
+  stamps its own times (see "Job times are recorded by the job store").
 - **`Analysis` gets its own dedicated `AnalysisRepository`**, not folded
   into `TranscriptRepository`. Resolves former open question #6.
 - **`ClipStore::get` and `FinalizedAudio::path` both return an opaque
@@ -1012,18 +1049,607 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
   `AppState` dropped its seven `app::testing`-backed fields
   (`series`/`speakers`/`attributions`/`castings`/`dicts`/`analyses`/
   `reviews`); every route that used one now passes `state.store.clone()`
-  instead. The only production fakes left are `FakeAudioProcessor` (no
-  real `AudioProcessor` adapter exists yet) and `InMemoryJobQueue`
-  (in-memory by the one-process design) — `EngineRegistry`/`VoiceCatalog`
+  instead. The only production fake left is `InMemoryJobQueue`
+  (in-memory by the one-process design; `FakeAudioProcessor`, formerly
+  also here, was replaced by `PcmClipAnalyzer`, see "Audio analysis is
+  real") — `EngineRegistry`/`VoiceCatalog`
   stay `app::testing` types too, but as the already-documented
   process-local caches, not a simplification.
 
+- **`RegenerateSegments` is done, end to end** (`domain::regeneration`, a
+  `Start*`/`Run*` pair in `app`, `POST /jobs` kind `regenerate_segments`).
+  Settled decisions:
+  1. `RegenerateParams` is `{ transcript, targets: BTreeMap<SegmentId,
+     Option<VoiceId>> }` — one map from segment to optional voice override,
+     replacing the earlier `{ transcript, segments, voice_overrides }`
+     sketch. One map makes a duplicate segment, or an override for a segment
+     that wasn't requested, unrepresentable.
+  2. The default voice is the segment's recorded `render.voice`; the engine
+     is always the transcript's own, so there is no engine parameter.
+  3. Pronunciation uses the transcript's recorded dict ids
+     (`Transcript::dicts()`, in order), re-fetched at run time so their
+     *current* content applies. A dict deleted since is skipped, not an
+     error — a deleted dict must not permanently block repairing a
+     transcript.
+  4. Override voices are not checked against `VoiceCatalog` (voices are
+     validated at use time); an unknown voice surfaces as the engine's
+     render error and a `Failed` job.
+  5. Each finished render is applied and saved on its own (re-fetch
+     transcript, `replace_render`, save), so the transcript is durable and
+     consistent after every segment. Cancellation or a mid-run failure
+     leaves already-replaced segments replaced, with no rollback; `revision`
+     rises by one per regenerated segment.
+  6. The replaced clip's file is left on disk; `RunRegenerateSegments` never
+     deletes from `ClipStore` (the port has no delete).
+  7. A segment's `speaker` and `text` never change. `render` and `spoken` (a
+     spoken-only text override, plan 014) change together.
+  `Transcript::replace_render` now rejects a zero-duration render
+  (`TranscriptError::ZeroDuration`), as `Transcript::new` always did. The
+  hole mattered: a transcript saved with a zero-duration segment could
+  never be loaded again, since `from_stored` re-runs `new`'s validation.
+  `plan_regeneration(params, transcript)` is the pure preflight (returns
+  every problem found, like `plan_generation`). `JobQueue` gained
+  `enqueue_regenerate_segments`. `StartRegenerateSegments` preflights before
+  persisting anything, like `StartGenerateAudiobook`, so a bad request
+  fails immediately rather than becoming a `Failed` job. The web UI has no
+  control for this yet.
+
+- **`FinalizeAudiobook` encodes in parallel, reuses what it encoded last
+  time, and reports progress through both of its passes.** Driven by a
+  59-hour book (4,148 segments) whose finalize took over an hour while the
+  progress bar sat on its last tick. What changed:
+  - `FfmpegM4bWriter` cuts the book into **parts** — runs of consecutive
+    clips, never spanning a chapter, about ten minutes long — and encodes
+    each with its own ffmpeg process, as many at once as the machine has
+    cores, to a raw AAC (ADTS) file. The parts are then copied into the
+    m4b by `adapter-media`'s own MP4 writer (next bullet), not by ffmpeg.
+  - **`adapter-media` writes the MP4 container itself** (`mp4.rs`, about
+    700 lines with tests). ffmpeg's MP4 writer takes time proportional to
+    the square of the file's length — 10 s, 26 s, 90 s, 356 s for 6, 12,
+    24, 59 hours of this audio, where Matroska output of the same input is
+    linear — and that, more than encoding, was most of the original hour.
+    The job is narrow: the parts are already AAC frames, so the writer
+    strips each frame's ADTS header into `mdat` and describes the frames in
+    `moov`. Its box layout mirrors, field for field, what ffmpeg's `ipod`
+    muxer writes (read off a file ffmpeg produced): one audio track, the
+    chapters as a QuickTime text track, and again as a Nero `chpl` list.
+    Checked against ffmpeg's own mux of the same 363 parts: identical box
+    tree apart from chunk grouping and the omitted encoder tag, identical
+    audio packets (stream-copy MD5), the same 51 chapter titles, and all
+    59 hours decode without error. Not checked: files past 4 GiB (about
+    120 hours at this bitrate), where the 64-bit `mdat` size and `co64`
+    paths are covered by unit tests only; and players other than ffmpeg.
+  - Encoded parts are kept in `<output_dir>/parts/<transcript>/`, named by a
+    hash of the clip paths they hold. A regenerated segment has a new clip,
+    so only the part around it is encoded again on the next finalize; parts
+    no longer used are deleted after a successful write. This is the
+    "splice only what changed" idea from the earlier decision, done at part
+    granularity and entirely inside the adapter — no domain snapshot of the
+    previous finalize was needed. `DeleteTranscript` does not remove this
+    directory (nor the m4b), the same as it leaves clips.
+  - Separately encoded parts cannot be joined sample-exactly: every join
+    adds about 60 ms of near-silence (encoder priming plus frame padding),
+    about 22 s over that book's 363 joins. Joins fall between segments.
+    Chapter marks are therefore placed where each chapter's first part
+    actually starts in the file, counted in frames as it is written, not at
+    `M4bSpec`'s nominal times, so they do not drift.
+  - `M4bWriter::write` now takes `&[MuxClip]` (handle plus duration, which
+    the writer needs to find chapter boundaries among the clips) and a
+    `&dyn MuxProgress`, and returns `None` when the progress hook answers
+    `MuxControl::Stop`. `MuxProgress` is the second `#[async_trait]` port
+    after `TtsEngine`, for the same reason: the writer is `dyn`-dispatched
+    in `adapter-http`, so it cannot take a generic parameter, and the hook
+    has to await a job save.
+  - `RunFinalizeAudiobook`'s progress counts segments as their audio is
+    encoded, plus one final unit for writing the file (total = segments +
+    1, as before this work). Resolving clip handles no longer ticks, and
+    the write pass — a few seconds now — is that single last unit rather
+    than a second count of every segment, which briefly made the total read
+    as twice the book's segments. A cancel is noticed at the next report in
+    either pass and the writer kills its ffmpeg processes (`kill_on_drop`),
+    where before ffmpeg ran to the end regardless.
+  - The byte-serving routes (`/clips/{id}/audio`, the voice sample route,
+    `/transcripts/{id}/audio/file`) stream from disk and honor `Range`
+    requests via `tower_http`'s `ServeFile`, replacing the whole-file read
+    noted above; a 2 GB m4b no longer costs 2 GB of memory per request, and
+    a player can seek in it.
+  Measured on that book, 16 cores: encode pass 6 min 20 s; write pass
+  under 10 s; a re-finalize with every part cached is the write pass alone.
+
+- **Finished m4b files carry the book's title and author as tags.** Before
+  this, they had only chapters, so a library server (Audiobookshelf) or a
+  player fell back to the file name, a transcript UUID. `M4bSpec` gained
+  optional `title`/`author`, set by `with_tags(title, author)` (an empty
+  author is left untagged); `M4bSpec::build`'s signature and the
+  `M4bWriter` port are unchanged, since the spec already crosses that port.
+  `RunFinalizeAudiobook` sets them from the `Book` it already fetches.
+  `adapter-media`'s MP4 writer emits a `udta/meta/ilst` box, laid out as
+  ffmpeg's `ipod` muxer writes it: title as `©nam` and `©alb`, author as
+  `©ART` and `aART`, `©gen` "Audiobook", and `stik` 2 (audiobook). Checked
+  by an integration test reading the tags back with `ffprobe`. Files
+  finalized before this change were tagged once by hand, with an ffmpeg
+  stream copy; any re-finalize now produces tags itself.
+
+- **Finalizing ends editing: it deletes the transcript's clips and parts,
+  and the m4b becomes the only copy of the audio.** Driven by disk use
+  (clips were 28 GB of WAV against 4.4 GB of finished m4b) and by how the
+  app is actually used: one listener, for travel, whose workflow is
+  generate -> analyze for TTS glitches -> regenerate those -> finalize. A
+  mispronunciation noticed hours into listening is lived with, not fixed,
+  so keeping every clip for a later fix-and-refinalize loop cost far more
+  than it was worth. Supersedes the "per-segment clips are the source of
+  truth" decision above (now scoped to before finalize) and the
+  re-finalize-reuses-unchanged-parts part of the parallel-encoding entry
+  above.
+  - `domain`: `Transcript` gained `mark_finalized`/`is_finalized`. A
+    finalized transcript refuses `replace_render`
+    (`TranscriptError::Finalized`), and `plan_regeneration` reports
+    `RegenerateProblem::Finalized` alone, so `StartRegenerateSegments`
+    rejects the request up front (HTTP 400). There is no un-finalize: the
+    clips an edit would need are gone. The text, speakers, and timeline
+    stay, so the audit page can still show what was read.
+  - `app`: `ClipStore` gained `delete` (deleting a missing clip succeeds).
+    `RunFinalizeAudiobook`, after writing the m4b, re-fetches the
+    transcript and fails with `TranscriptChanged` if its revision moved
+    during the write (saving the flag from the stale copy would undo that
+    edit); otherwise it saves the `FinalizedAudio`, marks and saves the
+    transcript, then deletes every clip best-effort — a clip that won't
+    delete is wasted disk, not a reason to fail a job whose m4b is done. A
+    finalized transcript can't be finalized again (`AlreadyFinalized`) or
+    analyzed (`RunAnalyzeSegmentsError::Finalized`); both surface as a
+    `Failed` job, since their `Start*` halves don't read the transcript,
+    and the UI never offers either.
+  - `adapter-media`: a successful write deletes
+    `<output_dir>/parts/<transcript>/` outright. A stopped or failed write
+    still leaves its finished parts, so a retry encodes only what's
+    missing — the one job the part cache still has.
+  - `adapter-store`: the transcript row gained `finalized`, defaulting to
+    `false` for rows saved before this, which were all still editable.
+  - Transcripts finalized before this change have an m4b but are not
+    marked finalized, so they keep their clips; the UI still offers
+    "Finalize audiobook" for them, and running it is what releases their
+    clips.
+
+- **m4b audio is mono AAC-LC at 48 kbit/s**, not ffmpeg's ~128 kbit/s
+  default, which the encoder had been left on. The clips are speech at
+  24 kHz (pocket-tts), so nothing above 12 kHz exists to keep; at 128k the
+  59-hour book was ~3.4 GB, at 48k it is ~1.3 GB. 48k is about the floor
+  for ffmpeg's native AAC encoder on speech. HE-AAC would go lower but
+  needs the non-free `libfdk_aac` (absent from ordinary ffmpeg builds) and
+  SBR signalling in our MP4 writer; Opus would go lower still but doesn't
+  fit m4b or that writer. The bitrate is an `FfmpegM4bWriter` setting
+  (`with_bitrate`, default `DEFAULT_BITRATE_KBPS`), invisible above the
+  `M4bWriter` port; `bin` uses the default. The sample rate is left as the
+  clips have it; stereo input is downmixed. The encoder arguments are
+  hashed into each cached part's name, so a part encoded with other
+  settings is never reused into a new m4b. m4b files finalized before this
+  keep their 128k audio (their clips are gone); a one-off ffmpeg transcode
+  (`-c:a aac -b:a 48k -ac 1 -map_metadata 0 -map_chapters 0`) shrinks them.
+- **The audiobook library is the permanent home of a finished m4b, and
+  publishing moves the file there** (built). The library is
+  Audiobookshelf on another machine, reading a folder on a NAS that this
+  machine also mounts; local disk should hold nothing for a book once it is
+  published, continuing "finalizing ends editing" (clips deleted) one step
+  further (the m4b moved). A `PublishAudiobook` job (`Start*`/`Run*`) sits
+  behind a `LibraryPublisher` port, implemented by the
+  `adapter-audiobookshelf` crate, which copies the m4b into the library's
+  `Author/Series/Vol N - Title/` layout under a temporary name, verifies
+  its size, renames it into place (so the library never scans a
+  half-copied file), and asks Audiobookshelf to rescan. The rescan call is
+  required, not optional: the server's library folder is itself a network
+  mount, where its file watcher doesn't see writes from other machines.
+  Which transcript is in the library is recorded per book; see "One
+  library entry per book" below. The folder layout comes from
+  a pure `domain` function over book and series (`plan_publication`, giving
+  a `ShelfLocation`); the adapter turns it into safe folder names.
+  Details:
+  - The port has five methods: `upload` (copy, verify, rename, rescan;
+    returns the library copy's handle), `download` (a handle this machine
+    can read as a file), `retrieve` (copy the library copy to a local
+    destination), `remove` (delete the library copy), and `discard` (delete
+    a superseded local copy; deleting a missing one succeeds).
+    `RunPublishAudiobook` calls `upload`, saves the book's `LibraryEntry`,
+    and only then `discard`s the old local copy, best-effort, so a crash
+    never leaves the database pointing at a missing file.
+  - A failed rescan fails the job. The file is already in the library but
+    no entry records it and `FinalizedAudio` still points at the local
+    copy, so nothing is lost; "Send to library" again overwrites the same
+    destination.
+  - Series choice (open question #3, answered *for publishing only*): an
+    explicit `series` in the request must contain the book; otherwise the
+    book's only series is used, none if it is in none, and several is an
+    `AmbiguousSeries` preflight problem (HTTP 400). The sequence is the
+    book's 1-based position in an `Ordered` series; an `Unordered` series
+    gets no `Vol N - ` prefix. An empty author is filed under
+    `Unknown Author`.
+  - `bin` and `xtask` take named flags, parsed with `clap`
+    (`--library-dir`, `--abs-url`, `--abs-library-id`, `--abs-token` /
+    `FORGE_ABS_TOKEN`; all four or none), replacing `bin`'s positional
+    arguments. Without them publishing is disabled and `POST /jobs` with
+    kind `publish_audiobook` answers 409.
+  A sweep for orphaned clips/parts/m4b files (open questions #1, #7) is the
+  companion piece, not built.
+- **One library entry per book; replacing swaps which transcript holds
+  it.** Every transcript of a book publishes to the same
+  `Author/Series/Title/Title.m4b`, so a per-transcript `published` flag
+  (the first design) let a second publish silently overwrite the first
+  file while both transcripts claimed to be in the library. The record is
+  now per book: `domain::publication::LibraryEntry { book, transcript,
+  handle }`, stored by a new `LibraryEntryRepository` (`save`, `get(book)`,
+  `delete(book)`), so at most one transcript of a book is in the library
+  by construction. `FinalizedAudio` lost `published`, `mark_published` and
+  `is_published`, and its `path` is now permanent: it is where `adapter-media`
+  wrote the m4b, absent from disk while the audio is in the library, and
+  where the audio returns to if another transcript of the book replaces
+  it. The library's own handle lives on the `LibraryEntry`.
+  - Replacing brings the previous audio home first, because a finalized
+    transcript's clips are gone and its audio cannot be rebuilt. The order
+    inside `RunPublishAudiobook` is the design: `retrieve` the previous
+    transcript's audio to its `FinalizedAudio::path`; delete its entry;
+    `remove` its library copy; `upload` the new audio; save the new entry;
+    `discard` the new audio's local copy. A crash between delete-entry and
+    remove leaves a stray library file nothing points at, never a record
+    of a missing file; a crash after `retrieve` leaves a harmless extra
+    local copy; a failed upload leaves the previous audio local and the
+    book with no entry, so "Send to library" is the retry. If the previous
+    transcript's `FinalizedAudio::path` already equals its library handle
+    (a leftover row from the first design), the run fails with
+    `PreviousAudioNotRestorable` before `retrieve`, so the only copy is
+    never removed.
+  - Replacing is explicit. `PublishParams` gained `replace`; without it,
+    publishing while another transcript is in the library is the
+    `OtherInLibrary` preflight problem (HTTP 400), so a stale page cannot
+    replace by accident. Publishing the transcript that already is in the
+    library is `AlreadyInLibrary`, also a 400; this removes the earlier
+    "publishing again only rescans" path.
+  - `LibraryPublisher` has five methods: `upload` (was `publish`),
+    `download`, `retrieve`, `remove`, and `discard`. `download` returns a
+    handle (a `String`) that this machine can read as a local file, not
+    bytes and not a stream: the same convention as `ClipStore::get`, so
+    `adapter-http` serves it with `ServeFile` and keeps `Range` support. For
+    `adapter-audiobookshelf` the library folder is mounted, so `download`
+    returns the library path itself and copies nothing; a library reachable
+    only over REST would fetch into a cache file and return that path. A
+    stream was rejected: it would need `Range` plumbed through the port and
+    a byte-stream type in `app`.
+  - `GET /transcripts/{id}/audio/file` resolves its file through
+    `LocateFinalizedAudio`: the local m4b, or `download` when this
+    transcript is the one in the library. It answers 409 if the audio is in
+    the library but `bin` has no library configured.
+    `GET /transcripts/{id}/audio` reports a `library` state (`not_in_library`,
+    `in_library`, or `other_transcript` with that transcript's id) instead of
+    `published`, and offers the `publish` link unless the transcript is
+    already in the library.
+  - `DeleteTranscript` clears the book's entry when it is the deleted
+    transcript's, and leaves the library file where it is, like the m4b and
+    clips.
+  - The audit page shows one indicator per library state: nothing of the
+    book in the library is the "Send to library" action with no badge; this
+    transcript in the library is the "In library" badge with no action;
+    another transcript in the library is an "Other version in library" badge
+    that links to it, plus a "Replace" action. Whole-file playback is
+    removed (download stays), so the sticky player only plays segment clips
+    and is hidden for a finalized transcript.
+
+- **Inline formatting is carried as spans beside the text, and never written
+  into it.** Before this, `adapter-extract` used `html2text::from_read`,
+  whose plain decorator writes markup as characters: across the eleven books
+  in the store, bodies held thousands of `*italic*` and `**bold**` runs (2,949
+  in one book), 337 paragraphs starting `# `, 1,564 starting `* `,
+  `[text][3]` link references, and 118 `[3]: http...` definition paragraphs,
+  all of it sent to the TTS engine. Now a custom `html2text` decorator
+  (`MarkDecorator`, not the crate's `rich` mode, which still writes `*`,
+  backticks, `# ` and `> `) writes no markup characters and tags italic, bold
+  and strikethrough; `epub::to_marked_text` turns the tagged lines into
+  paragraph text plus byte-range `StyleSpan`s. Headings, list bullets, block
+  quotes, links, code and superscripts therefore come through as plain
+  paragraphs with no prefix and no mark; ordered-list numbers are kept.
+  - `ExtractedChapter` carries the spans unvalidated; `RunExtractBook`
+    validates them (`Marks::new`, `fits`), then runs
+    `text::canonicalize_marked`, which does `canonicalize`'s rewrite while
+    moving every span boundary to where its character ended up (a span whose
+    text vanishes is dropped), and builds the chapter with
+    `Chapter::with_marks`.
+  - `segment` re-bases a chapter's marks onto each `SegmentDraft`: segmentation
+    trims and re-joins paragraphs, so a draft's text is not a slice of the
+    body. A mark never crosses a paragraph break or speaker change in a
+    draft; one that did is split.
+  - `RunGenerateAudiobook` copies `draft.marks` onto the `Segment`;
+    `Transcript::new`/`from_stored` check they fit the text. The text sent to
+    the engine is built from `Segment::text` exactly as before: marks are
+    never sent to a TTS engine.
+  - `adapter-store` rows gained `#[serde(default)] marks`, so existing books
+    and transcripts load with no marks and keep their old text, asterisks
+    included. Converting them is a separate decision.
+
+- **AO3 HTML downloads are a source of their own.** After an outage, Archive
+  of Our Own's work downloads are HTML only (no epub), and AO3 is this
+  project's main source of books. `ExtractionSource::Ao3`/`BookSource::Ao3`
+  rather than a generic HTML source: the parser depends on AO3's layout
+  (`#preface`, `#chapters`, `.meta.group`, `h2.heading`), so a generic name
+  would promise something it doesn't do. Kept: the title, the byline's
+  authors (a `rel="author"` link elsewhere, such as a related work in the
+  afterword, is ignored), the work summary as an opening chapter titled
+  `Summary`, and each chapter body titled by its heading. Dropped, by the
+  user's choice: tags and stats, every kind of author note (work, chapter,
+  and end notes), chapter summaries, and AO3's boilerplate. `scraper` (ISC)
+  selects the parts; each body then goes through the shared
+  `html::to_marked_text` (moved out of the epub extractor, unchanged), so
+  italics become marks and paragraphs follow the epub rules. An image-only
+  chapter is dropped rather than failing the extraction (unlike epub, where
+  an empty spine item still fails it). The single-chapter fallback (no
+  `div.userstuff` child of `#chapters`: the whole element is one untitled
+  chapter) is unverified against a real one-chapter download. `----`
+  scene-break paragraphs pass through as text, as `* * *` does from epubs.
+
+- **Edits to what is said are spoken-only overrides; chapter names are
+  edited on the book** (plan 014). Two decisions made with the user: a text
+  edit changes only what the engine is asked to say, and a chapter rename
+  applies to the book.
+  - The override is `Segment::spoken: Option<String>`. The segment keeps the
+    author's `text` for the audit page's reading text, for the generated
+    epub, and for its italics (`marks`); the override sits beside it and only
+    the TTS path sees it (`Segment::spoken_text`). Pronunciation dicts still
+    apply on top of it. It lives on `Segment`, and is persisted, because a
+    later regeneration of the same segment (a voice change, say) must keep
+    saying the edited words; it can't be recovered from
+    `Rendered::utterance`, which is the text *after* pronunciation rules.
+  - `spoken` and `render` change together: `Transcript::replace_render`
+    takes the override and sets both, so the stored audio always matches
+    the stored override, and nothing sets `spoken` alone. A blank override is
+    rejected (`TranscriptError::EmptySpoken`).
+  - `RegenerateParams::targets` maps each segment to a `TargetEdit { voice,
+    spoken: SpokenEdit }`, where `SpokenEdit` is `Keep | Set(text) | Clear`.
+    `plan_regeneration` normalizes: a `Set` is trimmed, a blank one is a
+    problem (`EmptySpokenText`), and one equal to the segment's own text
+    (trimmed) resolves to no override. `RunRegenerateSegments` passes the
+    resolved value straight to `replace_render`. Over HTTP the request's
+    `spoken` is absent or `"keep"`, `{"set": "..."}`, or `"clear"`.
+  - The audit page batches: edits and plain re-renders collect into one
+    pending batch (client state only; a reload drops it), sent as a single
+    `regenerate_segments` job, because repairs come in groups (everything
+    analysis flagged) and one job per segment would flood the jobs list.
+  - A chapter rename is `Book::rename_chapter` through a `RenameChapter` use
+    case, so every transcript of the book, its m4b chapter markers at the
+    next finalize, and its epub use the new name. Chapter titles are not
+    spoken, so a rename re-renders nothing. `GET /books/{id}/chapters`
+    (index and title only) exists because `GET /books/{id}` carries every
+    chapter body, megabytes for a long book; `PUT /books/{id}/chapters/{index}`
+    renames. A finalized transcript's m4b keeps the names it was written with
+    (its clips are gone, so it is never re-finalized); re-tagging an existing
+    m4b is out of scope.
+
+- **Audio analysis is real: `PcmClipAnalyzer` ports the predecessor's noise
+  detector and adds a dead-air detector.** Until now `AnalyzeSegments` ran
+  against `app::testing::FakeAudioProcessor` in production, so the analyze
+  step of generate -> analyze -> regenerate -> finalize was silently a
+  no-op. `adapter-media` now implements `AudioProcessor::probe`
+  (`PcmClipAnalyzer`: read the file, decode and analyze in
+  `spawn_blocking`), the port itself unchanged. `adapter-http` holds it
+  through the same shadow-trait pair as the other real adapters
+  (`DynAudioProcessor`/`AudioProcessorHandle`) and `AppState::new` takes it
+  as an argument, so no fake remains in production wiring except the job
+  queue.
+  - **`NoiseArtifact` is a faithful port** of `book_converter`'s
+    `noise_artifact_filter.py` detection half (amplitude trigger, spectral
+    centroid confirmation, centroid extension), constants unchanged. They
+    were tuned against an 8.5-hour book and a 45-candidate labelled set
+    (the file's comments, now in `analysis/noise.rs`, are the only record).
+    The splice/fade half is not ported: nothing cuts audio yet.
+  - **`DeadAir` thresholds come from measuring this project's real clips**
+    (2,177 mono 16-bit 24 kHz WAVs, 20 ms frames, silent = more than 40 dB
+    below the clip's loudest frame): leading silence max 0.76 s, trailing
+    max 1.74 s, longest interior silence max 2.40 s (p99 1.86 s). Dead air
+    is an interior silent run of at least 3.0 s, or a leading/trailing run
+    of at least 2.0 s; that flags nothing in this corpus, which was already
+    listened to.
+  - **Dead air wins over an overlapping noise span.** The predecessor's
+    detector flags digital silence as an artifact (silence has no dips and
+    a perfectly still centroid); it had no dead-air detector to claim it. A
+    noise span overlapping any dead-air span is dropped, and the remaining
+    noise spans are merged where they overlap or touch.
+  - **A clip that is not mono 16-bit PCM WAV is an error**, not "no
+    findings" (the predecessor passed it through silently). Every clip this
+    app renders is that format; another one means something upstream
+    changed, and a clean-looking analysis would hide it. The WAV reader is
+    hand-written (~60 lines) because rendered clips can declare a `data`
+    chunk of 0x7FFFFFFF frames, which `hound` refuses; the declared size is
+    clamped to the bytes present.
+  - **Findings are clamped to `Rendered::duration`** by `RunAnalyzeSegments`
+    (empty ones dropped): the recorded duration comes from the engine's
+    `X-Duration-Ms` header, not the samples, so a finding ending at the last
+    frame can overshoot it by a millisecond and fail `Analysis::new`'s
+    bounds check.
+  - `realfft` (MIT; pulls in `rustfft`) is a new external crate in
+    `adapter-media`, for the spectral centroid. `domain`/`app` gain no
+    dependency.
+  - Parity with the Python detector was checked by the verifier on
+    synthetic artifacts. There are still no real artifacts in the corpus to
+    test against.
+
+- **Job times are recorded by the job store, not the domain.** Driven by the
+  need to filter and delete old jobs on the jobs page, which listed every job
+  ever run in no useful order. `SqliteStore` stamps `created_at` when it
+  first saves a job and `finished_at` when it first saves it in a finished
+  state (`Succeeded`, `Failed`, `Cancelled`); neither changes afterwards (an
+  `ON CONFLICT ... COALESCE` keeps the first finish time). `JobRepository::
+  list` returns `JobRecord { job, created_ms, finished_ms }` (milliseconds
+  since the Unix epoch). No `Clock` port and no timestamp type: nothing
+  varies that would justify the port, and the alternative (a clock generic on
+  every `Start*`/`Run*`, `Job::new(.., at)`, timed transitions) meant 60+
+  `Job::new` sites for the same result. `domain::job::Job` is unchanged. Jobs
+  saved before this have no times: they list with both `None`, sort last, and
+  match no age filter. The `jobs` table's new columns are added by an
+  idempotent `ALTER TABLE` on open. `ListJobs` returns newest first.
+  `DeleteJob` (`DELETE /jobs/{id}`) removes a finished job's record only
+  (409 for a queued or running one; cancel first); what the job produced is
+  untouched.
+
+- **`GET /books` lists summaries with pipeline facts, not full books.**
+  Driven by the web Books page, which showed only title/author/source and
+  had no way to tell what had been done for a book. Each item now carries
+  chapter and word counts, whether speakers were detected, every transcript
+  (`id`, `revision`, `finalized`, and the revision its m4b was written at),
+  and which transcript is in the library — and no chapter bodies, which had
+  made the list megabytes per book. `GET /books/{id}` still returns the full
+  book. The facts come from a new `ListBookOverviews` use case
+  (`app::use_cases::library`, returning `BookOverview`s). It reads
+  transcripts through a new port method, `TranscriptRepository::
+  list_summaries` (a `TranscriptSummary { id, book, revision, finalized }`),
+  because `find_by_book` builds every segment of every transcript: per book
+  that would deserialize the whole transcripts table once per book.
+  `SqliteStore` implements it by deserializing only the row's header fields
+  (serde skips `segments` unparsed into any type). The API reports facts,
+  not a stage: summarizing them as one "furthest step" badge is the web
+  client's presentation choice (`BookSummary::stage`, mapped in the UI's
+  status vocabulary). Series membership stays on the series resource; the
+  page joins the two client-side.
+
+- **The books listing is paged and answered from stored summaries; nothing
+  that doesn't change is computed per request.** Supersedes how the entry
+  above gathered its facts. Measured before: `GET /books` took 1.1 s for 15
+  books, because every request read all 15.6 MB of book JSON and 34.5 MB of
+  transcript JSON and counted 2.7 million words, in a debug build. The cost
+  grew with the library and with the length of every book in it. Rules now:
+  - **A fact that is fixed when a row is saved is stored then.**
+    `Book::word_count` (pure, in `domain`) is called once, by the store, on
+    save. The `books` table keeps `title`, `author`, `source`, `chapters`
+    and `words` in their own columns beside the JSON; `transcripts` keeps
+    `book`, `revision` and `finalized`. They are rewritten on every save, so
+    a renamed chapter or a new revision can't leave them stale. Indexes:
+    books by title, transcripts by book.
+  - **A listing's cost depends on the page, not the library.** A new read
+    port, `BookOverviews::list(PageRequest) -> Page<BookOverview>`, returns
+    one page ordered by title (ignoring ASCII case), then id. `SqliteStore`
+    answers it with a count, one page of summary columns, and four lookups
+    restricted to that page's books (transcripts joined to their m4b
+    revision, attribution existence, library entry, library link). It never
+    reads a chapter body or a segment.
+  - A port of its own, not a use case composed from the repositories as
+    before: composing needed either unbounded reads (`list_summaries` for
+    every transcript, `list_links` for every link) or a batch method on
+    each of five repositories, each repeated in the trait, its `&T`
+    forward, its fake, and three places in `adapter-http`'s shadow. The
+    join is a query, and belongs to the store. What it gives up: the
+    in-memory fake (`InMemoryBookOverviews`) is seeded with finished
+    overviews, so the join itself is tested only against real SQLite, in
+    `adapter-store/tests/overview.rs`. `ListBookOverviews` is now a thin
+    use case over the port.
+  - `GET /books?page=&per_page=` (defaults 1 and 50; `per_page` 1 to 200;
+    anything else is 400). The collection envelope gained `per_page` and
+    `prev`/`next` links, and `total` is the whole listing. A page past the
+    end is empty, not an error. `GET /books/{id}` is unchanged: the full
+    book, chapter text included.
+  - Existing databases are upgraded on open: the columns are added and
+    filled once (`book::backfill`, `transcript::backfill`), reading each old
+    row a single time; later opens find nothing to fill.
+  - `TranscriptRepository::find_by_book` uses the `book` column instead of
+    parsing every transcript and filtering, and `list_summaries` reads the
+    columns. Nothing calls `list_summaries` or
+    `LibraryEntryRepository::list_links` any more; both remain on their
+    ports.
+  - **The web Library page still loads every book**, 200 per request, and
+    filters, counts and selects in the browser. Each request is bounded and
+    a summary is a few hundred bytes, but the page's total work is linear in
+    the library. Moving its stage/series/source filters and search to the
+    server is open question #10.
+  - `cargo xtask` now runs `bin` with `--release`. It is the everyday way
+    to start the app, and the debug build was several times slower at
+    everything it does with text.
+
+- **The audiobook library's ebooks that have no audiobook can be listed and
+  imported.** The library already holds epubs waiting for an audio version;
+  this finds them and feeds one into the existing pipeline.
+  - A new port, `LibraryCatalog` (`app::ports::library`), with two methods:
+    `ebooks_without_audio()` returning raw `LibraryEbook { id, title, author,
+    series }`, and `fetch_ebook(item, destination)`, which copies the epub to
+    a local path that appears only once complete. A port because
+    `adapter-http` cannot call `adapter-audiobookshelf` directly; a separate
+    trait from `LibraryPublisher`, not two more methods on it, so the publish
+    use cases and their fakes are untouched. `AudiobookshelfLibrary`
+    implements both, and `bin` hands the one value to
+    `AppState::with_publisher` and `with_catalog`: the same four
+    `--library-dir`/`--abs-*` flags enable both.
+  - Importing adds no job kind and no `ExtractionSource` variant.
+    `StartImportLibraryEbook` fetches the epub, then delegates to
+    `StartExtractBook` with `ExtractionSource::Epub(destination)`; the book
+    is an ordinary `BookSource::Epub` book. The fetch runs inside the HTTP
+    request, before a job exists: an epub is a few megabytes, and a work the
+    library can't supply is then an error response (502) with no failed job
+    left behind. `adapter-http` mints the destination under `uploads_dir`,
+    as it does for a browser upload.
+  - The adapter uses the server's API only, not the mounted folder:
+    `GET /api/libraries/{id}/items?limit=0&minified=1` to list (keeping
+    items whose `ebookFormat` is `epub` and whose `numAudioFiles` and
+    `numTracks` are both zero), and `GET /api/items/{id}/ebook` to fetch.
+    The API knows which file is the ebook; path arithmetic against one mount
+    point would have to guess, and breaks for a library with several
+    folders. Other ebook formats are not listed, since only epub is
+    extracted. **Not verified against a live server**: the response shape
+    is from Audiobookshelf's source and is covered by `wiremock` tests only.
+  - REST: `GET /library/ebooks`, `POST /library/ebooks/{id}/imports` (202
+    with the `extract_book` job). Both answer 409 with no library
+    configured. The library's series (a display string such as
+    `The Saga #2`) is shown but not turned into a `Series`.
+  - Which library work a book came from is recorded; see the next entry.
+
+- **An imported book is linked to its library work, and its audio is
+  published into that work, never beside it.** Before this, an imported
+  book's m4b was filed by `Author/Series/Vol N - Title/`, which is the
+  ebook's folder only when the library happens to follow that layout and the
+  book is in the same series here; otherwise the library showed two works,
+  one with the ebook and one with the audio.
+  - `domain` knows only that a book may be the same work as something the
+    library holds (`LibraryLink`, an opaque `work` reference) and that
+    published audio goes to exactly one of two places (`Placement::Existing`
+    or `Placement::New`). Item ids, folders, and `Vol N -` naming stay in
+    `adapter-audiobookshelf`. Another library backend would put its own
+    reference in `work` and resolve it its own way.
+  - For a linked book `plan_publication` does not consult series at all:
+    `params.series` is ignored and `AmbiguousSeries` is not raised, since
+    series only ever chose a folder for a new placement. The audio and
+    library-entry checks are unchanged.
+  - `LibraryPublisher::upload` takes the `Placement`. The port's contract
+    for `Existing` is to land beside what the library already holds or
+    fail; an implementation must not fall back to a new location, because
+    that recreates the duplicate. `AudiobookshelfLibrary` asks
+    `GET /api/items/{id}` for the item's `relPath` on every upload (so an
+    item moved or renamed inside Audiobookshelf is still found) and writes
+    `<title>.m4b` into that folder. It refuses, copying nothing, when the
+    item is gone, when it is a single loose file with no folder of its own
+    (`isFile`), or when that folder is not a directory under the library
+    folder as mounted here. Like the catalog calls, this endpoint's shape is
+    covered by `wiremock` tests only, not yet by a live server.
+  - The link is written by `RunImportLibraryEbook`, which wraps
+    `RunExtractBook` and saves the link once the book exists. That is after
+    the job is marked succeeded, so a failed link save leaves an extracted,
+    unlinked book behind a succeeded job; the error is returned and logged.
+    The work reference travels from the HTTP handler to the run as a plain
+    argument, like every other job's parameters.
+  - Links live in `LibraryEntryRepository` (`save_link`, `get_link`,
+    `list_links`; a `library_links` table) rather than a repository of
+    their own: every reader of a link also reads the entry, one store backs
+    both, and a new port would have added a type parameter to both publish
+    use cases and every construction of them for no behavior.
+  - Publishing does not consume the link, so replacing the book's audio
+    later goes to the same work.
+  - `GET /books` items carry `library_work`. The web tab pairs a waiting
+    ebook with a book by that field only, and shows the book's stage in
+    place of the import action. It no longer matches by title and author: a
+    book added some other way is not that library work as far as publishing
+    goes, and showing it as imported would hide that.
+
 ## Open questions
 
-1. Keep previous clips so a user can revert a regeneration? (Leaning: immutable
-   content-addressed clips make history nearly free.)
+1. Before finalize, a regenerated segment's old clip is orphaned on disk,
+   not retained as history, and nothing deletes it. Finalizing deletes only
+   the clips the transcript currently references, so those orphans survive
+   it. Reclaim them (on regenerate, or by a sweep), or keep them for undo?
+   Given finalize now discards all history anyway, undo looks unlikely.
 2. Cover art source for the m4b: epub, URL, upload, or none?
 3. Can a book belong to more than one series? Which one goes in m4b tags?
+   (Publishing answers the folder-placement half: an explicit choice, or
+   the only series. m4b *tags* still carry no series.)
 4. What is the "unified ebook format" that `ExtractBook` exports?
 5. A book's cover-art source (open question #2) and multi-series membership
    (open question #3) are still unresolved, but Round 2's `CreateSeries`/
@@ -1043,27 +1669,38 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
    `AudioProcessor::probe` port, not yet designed), or a dedicated
    partial-progress repository. Deliberately deferred rather than guessed
    at; `RegenerateSegments`/`CleanSegments` may inform the shape once built.
-7. `FinalizeAudiobook`'s exact splice mechanism: given the Decisions entry
-   above (splice only what changed, don't rebuild), how does it know *which*
-   segments changed since the existing `FinalizedAudio` was built? Candidates:
-   have `FinalizedAudio` retain a snapshot of the segment clips/timeline it
-   was built from (so a pure `domain` diff can compare old vs. new), or have
-   `RunFinalizeAudiobook` track it some other way. Not designed — deferred
-   until the `RegenerateSegments`/`CleanSegments`/`FinalizeAudiobook` rounds
-   are actually built.
-8. Inline formatting (italics, bold, ...) from a source like epub is
-   discarded entirely today — `adapter-extract`'s `html2text` pass strips
-   all markup, and `Chapter::body`/`Segment::text` are bare `String`s with
-   nowhere to put span-level formatting even if it were captured.
-   Deliberately not building anywhere to put it yet: `adapter-tts-pockettts`
-   reports empty `capabilities()` (no IPA, no SSML/emphasis), so captured
-   formatting would have nowhere to go on the one engine that exists —
-   same "don't build a port nothing consumes" discipline as `ProgressSink`/
-   `Clock`/`AudioProcessor::clean`. If an engine that can use it shows up,
-   the shape to reach for is already proven elsewhere in this model:
-   `Attribution`/`DialogueSpan` already tags byte ranges of a chapter's body
-   with out-of-band info (there, speaker) separately from the stored text,
-   and `Utterance` already carries a second kind of span (`IpaSpan`)
-   alongside plain text, rendered into engine-specific markup by the engine
-   adapter itself. Emphasis would mirror both rather than inventing a third
-   pattern.
+7. `DeleteTranscript` still leaves the m4b, any parts from an unfinished
+   finalize, and (for an unfinalized transcript) its clips on disk. Fold
+   into whatever answers question #1's orphaned-clip cleanup. It also
+   leaves the library's copy when the deleted transcript was the one in the
+   library.
+8. Italics, bold, and strikethrough are now carried as marks (see the
+   Decision "Inline formatting is carried as spans beside the text"). Still
+   open: block structure (headings, lists, block quotes, scene breaks), which
+   is dropped to plain paragraphs, and whether any engine should act on the
+   marks (`adapter-tts-pockettts` reports no emphasis capability).
+9. Library links are only ever created by importing. Still open:
+   - A manual "this book is that library work" action, for a book added by
+     upload whose ebook is also in the library, and to repair a missing or
+     wrong link. Until then such a book publishes as a new work.
+   - Showing where a publish will land (joins its library work, or creates a
+     new one) before the user sends it.
+   - Whether `upload` should return a work reference for a new placement
+     too, so every published book is linked after its first publish and a
+     later replace cannot move if the book's title or series changed.
+   - Whether a linked work's series in the library should become a `Series`
+     here. Placement no longer needs it.
+   - A loose-file ebook is refused at publish, after the audiobook has been
+     generated. Refusing or warning at import would be kinder; it needs the
+     catalog to report it.
+10. The API pages the books listing, but the web Library page fetches every
+    page and filters in the browser (stage, series, source, title/author
+    search, with a count beside each choice). For a library large enough
+    that this matters, those filters and counts have to move to the server:
+    stage is derived from transcripts, m4b revisions and library entries,
+    so it would need to be stored or expressed in SQL, and series
+    membership lives in the series rows. Other unpaged collections
+    (`/jobs`, `/series`, `/speakers`, `/library/ebooks`) still return
+    everything. `GET /books/{id}` returns every chapter body at once, which
+    is megabytes for a long book; its callers that only need titles already
+    use `/books/{id}/chapters`.

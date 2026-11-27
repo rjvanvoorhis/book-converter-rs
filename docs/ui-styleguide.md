@@ -247,10 +247,18 @@ Components live in two places, split by whether they encode a *convention*:
 
 - **`web/src/components/`** — anything that encodes a visual or semantic rule
   that must not be re-decided per page: `Icon`, `Badge`, `Tag`, `Alert`,
-  `ErrorBanner`, `ProgressBar`, `EmptyState`, `Sidebar`.
+  `ErrorBanner`, `ProgressBar`, `EmptyState`, `Sidebar`, `FilterToggle`, `MenuSelect`,
+  `MenuButton`.
 - **Inline markup + a class** — plain structure with no decisions in it:
   panels, rows, forms, tables. Wrapping these in components would add
   indirection without preventing any mistake.
+
+### Sidebar
+
+Pinned on wide screens (`position: sticky`, full viewport height, its own
+scroll if the window is short), so navigation is reachable however far a page
+scrolls. Below 48rem it becomes a top bar that scrolls away, so it never
+covers the audit page's sticky `.player-bar`.
 
 ### Page header
 
@@ -303,9 +311,9 @@ Rules:
   the icon is supporting decoration and the words do the work.
 - **Don't render a control for something that cannot happen.** An action
   with no effect in the current state is hidden, not shown greyed out:
-  re-muxing an m4b that already matches the current transcript revision
-  produces an identical file, so that button is absent until the revision
-  moves. Reserve `disabled` for an action that *is* available but is
+  a finalized transcript's clips are gone, so the audit page renders no
+  segment play buttons, review controls, analysis panel, or finalize
+  button for it — only its text. Reserve `disabled` for an action that *is* available but is
   momentarily blocked — usually because its own request is in flight.
 
 ### Form controls
@@ -315,18 +323,67 @@ inputs, selects, and buttons lines up with no per-page nudging.
 
 - `label` is a flex column: label text, control, optional `.field-hint`.
 - `.checkbox-row` for a checkbox beside its text.
-- `.inline-form` for a row of controls that act together.
+- `.inline-form` for a row of controls that act together. A labelled control
+  in one (`<label>"Kind" <select/></label>`) works: the label takes the
+  row's share and the control keeps its 36px height, with buttons aligned to
+  the control rather than the caption. (Before this rule, the row's flex
+  basis landed on the control's *height* inside the column-flex label.)
 - `.stacked-form` for a form revealed by a button. **This replaces the inline
   `style="flex-direction: column; align-items: stretch;"`** that was in
   `library.rs`; inline styles are not an accepted escape hatch.
 - `select` carries a custom chevron as an inline SVG background (per theme) so
   it matches `Glyph::ChevronDown` rather than the platform arrow.
 
+### Filter controls
+
+A filter bar is **one quiet line** (`.filter-line`): no captions, no pill
+borders. An earlier pass used a captioned row of bordered chips per filter,
+and it took more room than the rows it filtered.
+
+- **`FilterToggle`** (`web/src/components/filter.rs`): one option as plain
+  text with its count, `aria-pressed` when selected, which underlines it in
+  the accent. Group them in `.text-toggles`. Start with "All"; clicking the
+  pressed toggle clears it. A status toggle takes that status's `Tone` and
+  glyph from the vocabulary (`job_status_look`), so it reads in the same
+  colors as the badges in the table.
+- **`MenuSelect`**: a borderless text trigger showing the current choice,
+  opening a small menu the app draws (surface, `--rule-strong` border,
+  `--shadow-md`, a check on the current item, counts on the right). It closes
+  on a pick, an outside click, or Escape. Use it instead of a native
+  `<select>` in filter bars: the OS draws a select's open menu outside the
+  design system.
+- Counts apply the *other* filters, so each says how many rows choosing it
+  would show.
+- The bulk action sits at the line's right end, `btn-danger btn-sm`.
+- A free-text filter is an `input[type="search"].filter-search` in the
+  right-hand cluster.
+- A filter with only one possible choice (e.g. Source when every book is an
+  epub) is not rendered.
+
+### Selection
+
+A table whose rows take a bulk action other than delete gets a leading
+`.col-select` checkbox column, the way a photo app selects pictures to "Add
+to album". The header checkbox selects every row *shown* (indeterminate when
+some are), selected rows get `tr.is-selected`, and each checkbox's
+`aria-label` names its row. Selection survives filter changes, so you can
+narrow, select, narrow differently, and select more.
+
+While anything is selected, a sticky `.selection-bar` sits above the table:
+`.selection-count`, the actions, and a ghost "Clear selection". Actions that
+choose a target open a **`MenuButton`** (`web/src/components/filter.rs`),
+`MenuSelect`'s sibling for actions rather than values: picking an item runs
+it and closes the menu. An item that would do nothing (a series every
+selected book is already in) is shown disabled with the reason as its hint,
+since its absence would read as a missing series. Report the outcome with a
+success `Alert` and clear the selection.
+
 ### Segmented toggle
 
-`.segmented` picks a two-option *value* — Respelling vs. IPA, for instance —
-and is **not** a `Tabs` substitute: tabs switch between sibling *views* of one
-resource, a segmented control decides which of two mutually exclusive values
+`.segmented` picks one of a few mutually exclusive *values* — Respelling vs.
+IPA, for instance — and is
+**not** a `Tabs` substitute: tabs switch between sibling *views* of one
+resource, a segmented control decides which of its mutually exclusive values
 applies right now. `aria-pressed` on each button is required and reflects
 which option is current; clicking a button sets the value, it never toggles
 independently of the other button.
@@ -426,7 +483,9 @@ action itself as a child.
 
 ### Tabs
 
-For switching between sibling views of one resource (Books/Series). Navigation
+For switching between sibling views of one resource (Books/Series/Waiting for
+audio, the last being books the audiobook library holds but this app does
+not yet). Navigation
 between *different* resources belongs in the sidebar.
 
 ### Audit surfaces
@@ -436,6 +495,20 @@ play button, `.segment-text` (a reading zone — serif, relaxed, measure-capped)
 findings, and review controls. Add `.is-flagged` to a segment carrying
 analysis findings; it gets a warning tint and a 3px inset bar, so flagged
 segments are findable while scrolling a long chapter.
+
+A segment's text is the author's words and is never edited. What the engine
+says instead is a spoken-only override, shown as a `.segment-spoken` line
+under the text: a neutral "Spoken as edited" badge and the override. The edit
+control (`Glyph::Edit`, in `.review-controls`) opens a `.segment-editor`, a
+stacked block under the text with the spoken text, a voice choice, and "Add
+to batch". Queued segments (the batch, held on the page and sent as one
+regenerate job from the Regenerate panel) get `.is-pending`, an info-tinted
+inset bar built like `.is-flagged`'s; when a row is both, pending wins. A
+chapter's heading has a ghost icon button that swaps it for an inline rename
+form; a finalized transcript's form says the finished audiobook keeps its old
+chapter names. The editing parts are not rendered for a finalized transcript.
+`.segment-main` is the plain wrapper holding the text and what hangs beneath
+it.
 
 `.chapter-toggle` is the disclosure button for extracted chapter text. It
 must carry `aria-expanded`, and its chevron takes `class="icon-chevron"` so
@@ -468,8 +541,29 @@ screens.** Add a row before inventing a status.
 | Finalized | current | Success | `Check` | Finalized |
 | Finalized | revision moved | Warning | `Warning` | Stale |
 | Finalized | absent | Neutral | — | Not finalized |
+| Library | this transcript in library | Success | `Check` | In library |
+| Library | another transcript of the book in library | Info | `ArrowRight` | Other version in library (a link) + Replace action |
+| Library | nothing of the book in library | — | — | no badge (Send to library action) |
+| Book | extracted only | Neutral | — | Not generated |
+| Book | speakers detected, nothing generated | Neutral | `Users` | Speakers found |
+| Book | a transcript, no m4b | Info | `Waveform` | Generated |
+| Book | only m4bs older than their transcript | Warning | `Warning` | Stale m4b |
+| Book | a transcript with a current m4b | Success | `Check` | Finalized |
+| Book | its audio is in the library | Success | `Check` | In library |
+| Segment | spoken text edited | Neutral | `Edit` | Spoken as edited |
 | Voice sample | rendered | — | `Play` | icon-only button |
 | Voice sample | not rendered | Warning | `Warning` | icon-only button |
+
+A **Book** row summarizes a whole book as the furthest step any of its
+transcripts reached (`BookSummary::stage`), one badge per book; "Finalized"
+and "In library" reuse the transcript-level looks so a book reads the same on
+the Library page as on its audit page. A book with more than one transcript
+says "*N* versions" in the meta beside the badge.
+
+The Library concept has no "not in library" badge: the "Send to library"
+action is that state's indicator, and each library state has exactly one.
+"Other version in library" is the one badge that is a link (`a.badge-info`);
+it goes to the audit page of the transcript that is in the library.
 
 Note the two deliberate absences. An unreviewed segment gets **no badge** —
 absence from `Review::entries` means "nobody has looked at this yet", and
@@ -505,7 +599,10 @@ it is correct output from an earlier revision, and the user may not care.
   Surface the server's reason rather than replacing it.
 - **Don't surface domain jargon the user hasn't met.** "Attribution" and
   "casting" appear in this codebase's domain model; the UI says "detected
-  speakers" and "assign voices".
+  speakers" and "assign voices". Likewise job kinds are API identifiers
+  (`extract_book`); the UI shows `job_kind_label`'s names (Extract book, Find
+  speakers, Generate audiobook, Voice sample, Analyze audio, Regenerate
+  segments, Clean segments, Finalize audiobook, Send to library).
 - Use the ellipsis character `…` in prose and pending labels (it is text, not
   an icon). Use an em dash `—` for parenthetical breaks.
 
@@ -585,10 +682,10 @@ What the migration changed, page by page:
 
 | Page | Now uses |
 |---|---|
-| `library.rs` | `.page-header` with the primary action; `.stacked-form` (the inline `style=` is gone); `.row` markup with `Tag` for source kind; `EmptyState` for both tabs; spinner-on-pending extraction button |
+| `library.rs` | `.page-header` with the primary action; `.stacked-form` (the inline `style=` is gone); `EmptyState` for both tabs; spinner-on-pending extraction button. Books tab: a selectable table (title, author, source `Tag`, chapter and word counts; series links; `BookStageBadge`), a filter line (stage toggles, title/author search, Series and Source `MenuSelect`s), and a `.selection-bar` whose `MenuButton` adds the selection to a series or a new one. "Waiting for audio" tab (`library_ebooks.rs`): the audiobook library's ebooks with no audiobook, as a table with a title/author search; a row not yet imported has an "Import" `.btn-sm` (spinner and "Importing…" while its request runs), and an imported one (a book whose `library_work` is that ebook's id) links to its book and shows that book's `BookStageBadge` in place of the action. `EmptyState` both for "nothing is waiting" and for a server with no audiobook library |
 | `book_detail.rs` | `.panel-title-row` + `.step-number` for the three pipeline steps; `Badge`/`AnalysisBadge`/`FinalizedBadge` on each transcript; `ProgressBar` for generation; `.row` transcript rows; `Icon` chevron with `aria-expanded` on chapters |
 | `jobs.rs` | `JobBadge` + a dedicated progress column; failure reason in a meta line beside the badge, not inside it; `.table-wrap`, `.col-actions`; `EmptyState` |
-| `audit.rs` | `Icon` play buttons; `AnalysisBadge`/`FinalizedBadge` in panel headers; `Badge` per finding; `ReviewBadge` + icon review controls; `.is-flagged` rows; `ProgressBar` for finalize |
+| `audit.rs` | `Icon` play buttons; `AnalysisBadge`/`FinalizedBadge` in panel headers; `Badge` per finding; `ReviewBadge` + icon review controls; `.is-flagged` rows; `ProgressBar` for finalize; `LibraryBadge` and the "Send to library" / "Replace" action in the Finalized audio panel header (series picker in the body only when the book is in several series); download only, no whole-file playback |
 | `speakers.rs` | `.row` header per speaker; `Icon` buttons for rename/alias/merge; `EmptyState` |
 | `narration.rs` | `sample_button`'s `Glyph` instead of `▶ ⚠ …`; `Tag` for dict kind; `.row` markup; `EmptyState` on all three lists; `.player-bar` for the sample player; `DictEntriesEditor`'s term/pronunciation grid and segmented Respelling/IPA toggle replacing the old `term=value` textarea and IPA checkbox |
 | `series_detail.rs` | `Icon` reorder arrows with `aria-label`; `.row` markup resolving book ids to titles; `Tag` for ordered/unordered; `EmptyState` |
@@ -600,7 +697,7 @@ disables it mid-generation.
 
 The status vocabulary in §6 is implemented once in
 `web/src/components/vocab.rs` (`JobBadge`, `ReviewBadge`, `AnalysisBadge`,
-`FinalizedBadge`) over the API DTOs, so a page renders a condition by calling
+`FinalizedBadge`, `LibraryBadge`) over the API DTOs, so a page renders a condition by calling
 into it rather than choosing a tone and wording for itself.
 
 ### Verified
@@ -630,9 +727,9 @@ than per-page:
 Nothing from this round. Two things remain genuinely out of scope because the
 backend features don't exist:
 
-- The audit screen has no staged-edit workflow, because
-  `RegenerateSegments`/`CleanSegments` aren't built (open question #7 in
-  `docs/architecture.md`).
+- `CleanSegments` isn't built, so the audit screen's only staged edit is
+  regeneration with a spoken-text edit (the batch, above); see open question
+  #7 in `docs/architecture.md`.
 - There is no persisted user-facing theme preference; `/styleguide`'s
   System/Light/Dark switch is a development aid that sets `data-theme` on
   `<html>` and is not stored.

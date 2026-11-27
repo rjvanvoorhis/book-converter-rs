@@ -2,6 +2,7 @@ use adapter_store::SqliteStore;
 use app::ports::persistence::BookRepository;
 use domain::book::{Book, BookSource, Chapter};
 use domain::ids::BookId;
+use domain::markup::{Marks, StyleSpan, TextStyle};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -16,6 +17,22 @@ async fn book_round_trips_through_sqlite() {
         vec![
             Chapter::new(Some("Chapter 1"), "It was a dark night.".to_owned()).unwrap(),
             Chapter::new(None, "The end.".to_owned()).unwrap(),
+            Chapter::with_marks(
+                None,
+                "Not a dark night.".to_owned(),
+                Marks::new(vec![
+                    StyleSpan {
+                        range: 4..5,
+                        style: TextStyle::Italic,
+                    },
+                    StyleSpan {
+                        range: 6..10,
+                        style: TextStyle::Bold,
+                    },
+                ])
+                .unwrap(),
+            )
+            .unwrap(),
         ],
     )
     .unwrap();

@@ -80,7 +80,7 @@ async fn write_sample_book(dir: &Path) {
 <head><title>Chapter One</title></head>
 <body>
 <p>It was a dark and stormy night.</p>
-<p>The rain fell in torrents.</p>
+<p>The rain fell in <em>torrents</em>.</p>
 </body>
 </html>"#,
     )
@@ -116,6 +116,10 @@ async fn extracts_title_author_and_chapters_in_spine_order() {
         book.chapters[0].body,
         "It was a dark and stormy night.\n\nThe rain fell in torrents."
     );
+    assert!(!book.chapters[0].body.contains('*'));
+    let marks = &book.chapters[0].marks;
+    assert_eq!(marks.len(), 1);
+    assert_eq!(&book.chapters[0].body[marks[0].range.clone()], "torrents");
 
     assert_eq!(book.chapters[1].title.as_deref(), Some("Chapter Two"));
     assert_eq!(book.chapters[1].body, "The end.");

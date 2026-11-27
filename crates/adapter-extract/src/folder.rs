@@ -46,6 +46,7 @@ pub async fn extract(folder: &str) -> Result<ExtractedBook, BookExtractorError> 
         chapters.push(ExtractedChapter {
             title: chapter_title,
             body,
+            marks: Vec::new(),
         });
     }
 

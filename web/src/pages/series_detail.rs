@@ -3,8 +3,8 @@ use leptos::task::spawn_local;
 use leptos_router::hooks::{use_navigate, use_params_map};
 
 use crate::api::library::{
-    add_book_to_series, delete_series, get_series, list_books, rename_series, reorder_series, Book,
-    Membership, Series,
+    add_book_to_series, delete_series, get_series, list_books, rename_series, reorder_series,
+    BookSummary, Membership, Series,
 };
 use crate::components::{EmptyState, ErrorBanner, Glyph, Icon, IconSize, Tag};
 
@@ -12,7 +12,7 @@ use crate::components::{EmptyState, ErrorBanner, Glyph, Icon, IconSize, Tag};
 pub fn SeriesDetail() -> impl IntoView {
     let params = use_params_map();
     let series = RwSignal::new(None::<Series>);
-    let all_books = RwSignal::new(Vec::<Book>::new());
+    let all_books = RwSignal::new(Vec::<BookSummary>::new());
     let error = RwSignal::new(None::<String>);
     let new_book_id = RwSignal::new(String::new());
     let rename_input = RwSignal::new(String::new());

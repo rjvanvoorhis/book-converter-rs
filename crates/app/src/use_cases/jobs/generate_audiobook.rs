@@ -26,6 +26,7 @@ use domain::{
     generation::{self, GenerateParams, GenerationContext, Narration, Plan, Problem},
     ids::{BookId, ChapterIdx, EngineId, JobId, SegmentId, TranscriptId, VoiceId},
     job::{Job, JobError, JobKind, JobState, Progress, ProgressError},
+    markup::Marks,
     segmentation::{SegmentDraft, SegmentLimits, segment},
     transcript::{Rendered, Segment, SpeakerRef, Transcript, TranscriptError},
     utterances::Utterance,
@@ -156,7 +157,7 @@ pub enum StartGenerateAudiobookError {
     #[error(transparent)]
     Context(#[from] GatherContextError),
     /// `params` failed preflight validation.
-    #[error("generation preflight failed: {0:?}")]
+    #[error("generation preflight failed: {}", super::join_problems(.0))]
     Plan(Vec<Problem>),
     /// The job repository failed to persist the new job.
     #[error(transparent)]
@@ -341,7 +342,7 @@ pub enum RunGenerateAudiobookError {
     Context(#[from] GatherContextError),
     /// `params` no longer validates — something changed since
     /// `StartGenerateAudiobook` preflighted it.
-    #[error("generation preflight failed: {0:?}")]
+    #[error("generation preflight failed: {}", super::join_problems(.0))]
     Plan(Vec<Problem>),
     /// [`Plan::narration`] is [`Narration::Cast`], but the book's
     /// attribution has since disappeared.
@@ -391,6 +392,7 @@ struct PreparedSegment {
     chapter: ChapterIdx,
     speaker: SpeakerRef,
     text: String,
+    marks: Marks,
     utterance: Utterance,
     voice: VoiceId,
 }
@@ -703,6 +705,7 @@ where
                 chapter: draft.chapter,
                 speaker,
                 text: draft.text,
+                marks: draft.marks,
                 utterance,
                 voice,
             });
@@ -757,6 +760,8 @@ where
                             chapter: item.chapter,
                             speaker: item.speaker,
                             text: item.text,
+                            marks: item.marks,
+                            spoken: None,
                             render: Rendered {
                                 voice: item.voice,
                                 utterance: item.utterance,
@@ -1145,7 +1150,12 @@ mod tests {
         let dialogue = "Hello there.";
         let body = format!("Intro.\n\n{dialogue}\n\nOutro.");
         let start = body.find(dialogue).unwrap();
-        let chapters = vec![Chapter::new(None, body).unwrap()];
+        let italic = domain::markup::Marks::new(vec![domain::markup::StyleSpan {
+            range: start..start + 5,
+            style: domain::markup::TextStyle::Italic,
+        }])
+        .unwrap();
+        let chapters = vec![Chapter::with_marks(None, body, italic).unwrap()];
         books.seed(
             Book::new(
                 book_id,
@@ -1242,6 +1252,14 @@ mod tests {
             SpeakerRef::Character(gandalf_id)
         );
         assert_eq!(transcript.segments()[1].render.voice, gandalf_voice);
+        assert_eq!(
+            transcript.segments()[1].marks.spans(),
+            [domain::markup::StyleSpan {
+                range: 0..5,
+                style: domain::markup::TextStyle::Italic,
+            }]
+        );
+        assert!(transcript.segments()[0].marks.is_empty());
         assert_eq!(transcript.segments()[2].speaker, SpeakerRef::Narrator);
         assert_eq!(transcript.segments()[2].render.voice, narrator_voice);
     }

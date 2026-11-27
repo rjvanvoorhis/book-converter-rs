@@ -9,11 +9,14 @@ license.workspace = true
 app.workspace = true
 domain.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", default-features = false, features = ["process", "fs", "rt"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+realfft = "3"
+tokio = { version = "1", default-features = false, features = ["process", "fs", "rt", "io-util"] }
 
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "process"] }
 tempfile = "3"
+async-trait.workspace = true
 uuid.workspace = true
 
 [lints]

@@ -9,6 +9,7 @@
 mod badge;
 mod dict_editor;
 mod empty;
+mod filter;
 mod icon;
 mod progress;
 mod sidebar;
@@ -18,8 +19,12 @@ mod vocab;
 pub use badge::{Badge, Tag, Tone};
 pub use dict_editor::{DictEntries, DictEntriesEditor};
 pub use empty::EmptyState;
+pub use filter::{FilterToggle, MenuAction, MenuButton, MenuOption, MenuSelect};
 pub use icon::{Glyph, Icon, IconSize};
 pub use progress::ProgressBar;
 pub use sidebar::Sidebar;
 pub use status::{Alert, ErrorBanner};
-pub use vocab::{AnalysisBadge, FinalizedBadge, JobBadge, ReviewBadge};
+pub use vocab::{
+    book_stage_look, job_kind_label, job_status_look, AnalysisBadge, BookStageBadge,
+    FinalizedBadge, JobBadge, LibraryBadge, ReviewBadge,
+};

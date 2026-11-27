@@ -96,6 +96,8 @@ pub enum JobKind {
     FinalizeAudiobook,
     /// Renders a short sample clip for a voice.
     GenerateSample,
+    /// Moves a finished m4b into the audiobook library.
+    PublishAudiobook,
 }
 
 /// Errors returned by [`JobState`]'s transition methods and their [`Job`]

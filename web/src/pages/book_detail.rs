@@ -386,10 +386,13 @@ pub fn BookDetail() -> impl IntoView {
                                                     </A>
                                                 </div>
                                                 <div class="row-meta">
-                                                    <AnalysisBadge
-                                                        analysis=analysis
-                                                        current_revision=revision
-                                                    />
+                                                    // Analysis is moot once clips are gone.
+                                                    {(!t.finalized).then(|| view! {
+                                                        <AnalysisBadge
+                                                            analysis=analysis
+                                                            current_revision=revision
+                                                        />
+                                                    })}
                                                     <FinalizedBadge
                                                         finalized=finalized
                                                         current_revision=revision

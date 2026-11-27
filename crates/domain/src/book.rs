@@ -1,7 +1,8 @@
 //! A book and its chapters, as extracted from a source. "Already extracted
 //! text" is just an existing [`Book`] — there's no separate concept for it.
 
-use crate::ids::BookId;
+use crate::ids::{BookId, ChapterIdx};
+use crate::markup::{Marks, MarkupError};
 
 /// Where a [`Book`]'s content came from.
 ///
@@ -14,6 +15,8 @@ pub enum BookSource {
     Folder,
     /// An EPUB file.
     Epub,
+    /// An Archive of Our Own work, from its HTML download.
+    Ao3,
     /// A URL.
     Url,
 }
@@ -24,6 +27,9 @@ pub enum ChapterError {
     /// The chapter body was empty after trimming.
     #[error("chapter body must not be empty")]
     EmptyBody,
+    /// The chapter's formatting spans don't fit its body.
+    #[error(transparent)]
+    Markup(#[from] MarkupError),
 }
 
 /// One chapter of a [`Book`]'s text.
@@ -32,18 +38,30 @@ pub enum ChapterError {
 ///
 /// ```
 /// use domain::book::{Chapter, ChapterError};
+/// use domain::markup::{Marks, MarkupError, StyleSpan, TextStyle};
 ///
 /// let chapter = Chapter::new(Some("Chapter 1"), "It was a dark and stormy night.".to_owned())?;
 /// assert_eq!(chapter.title(), Some("Chapter 1"));
 /// assert_eq!(chapter.body(), "It was a dark and stormy night.");
 ///
 /// assert!(matches!(Chapter::new(None, "   ".to_owned()), Err(ChapterError::EmptyBody)));
+///
+/// let marks = Marks::new(vec![StyleSpan { range: 7..12, style: TextStyle::Italic }]).unwrap();
+/// let marked = Chapter::with_marks(None, "It was dark.".to_owned(), marks.clone())?;
+/// assert_eq!(marked.marks(), &marks);
+///
+/// let too_long = Marks::new(vec![StyleSpan { range: 0..99, style: TextStyle::Bold }]).unwrap();
+/// assert!(matches!(
+///     Chapter::with_marks(None, "short".to_owned(), too_long),
+///     Err(ChapterError::Markup(MarkupError::OutOfBounds { .. }))
+/// ));
 /// # Ok::<(), ChapterError>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chapter {
     title: Option<String>,
     body: String,
+    marks: Marks,
 }
 
 impl Chapter {
@@ -59,7 +77,25 @@ impl Chapter {
         Ok(Self {
             title: title.map(ToOwned::to_owned),
             body,
+            marks: Marks::none(),
         })
+    }
+
+    /// Creates a chapter like [`Chapter::new`], with formatting `marks` over
+    /// `body`.
+    ///
+    /// # Errors
+    /// [`ChapterError::EmptyBody`]; [`ChapterError::Markup`] if `marks`
+    /// doesn't fit `body`.
+    pub fn with_marks(
+        title: Option<&str>,
+        body: String,
+        marks: Marks,
+    ) -> Result<Self, ChapterError> {
+        marks.fits(&body)?;
+        let mut chapter = Self::new(title, body)?;
+        chapter.marks = marks;
+        Ok(chapter)
     }
 
     /// Returns the chapter's title, if it has one.
@@ -68,10 +104,44 @@ impl Chapter {
         self.title.as_deref()
     }
 
+    fn set_title(&mut self, title: Option<&str>) {
+        self.title = title
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(ToOwned::to_owned);
+    }
+
     /// Returns the chapter's body text.
     #[must_use]
     pub fn body(&self) -> &str {
         &self.body
+    }
+
+    /// Returns how many words the body holds: its whitespace-separated runs.
+    ///
+    /// This walks the whole body. A book's text doesn't change after
+    /// extraction, so anything that shows the count repeatedly should store
+    /// it when the book is saved, not call this per request.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::book::Chapter;
+    ///
+    /// let chapter = Chapter::new(None, "Once  upon a\ntime.".to_owned())?;
+    /// assert_eq!(chapter.word_count(), 4);
+    /// # Ok::<(), domain::book::ChapterError>(())
+    /// ```
+    #[must_use]
+    pub fn word_count(&self) -> usize {
+        self.body.split_whitespace().count()
+    }
+
+    /// Returns the chapter's formatting spans, as byte ranges into
+    /// [`Chapter::body`].
+    #[must_use]
+    pub const fn marks(&self) -> &Marks {
+        &self.marks
     }
 }
 
@@ -84,6 +154,9 @@ pub enum BookError {
     /// The book had no chapters.
     #[error("a book needs at least one chapter")]
     NoChapters,
+    /// A chapter index that isn't in the book.
+    #[error("no such chapter: {0}")]
+    UnknownChapter(ChapterIdx),
 }
 
 /// A book: its identity, provenance, and extracted chapters.
@@ -95,7 +168,7 @@ pub enum BookError {
 ///
 /// ```
 /// use domain::book::{Book, BookError, BookSource, Chapter};
-/// use domain::ids::BookId;
+/// use domain::ids::{BookId, ChapterIdx};
 /// use uuid::Uuid;
 ///
 /// let chapters = vec![Chapter::new(Some("Chapter 1"), "Once upon a time...".to_owned()).unwrap()];
@@ -115,6 +188,17 @@ pub enum BookError {
 ///     Book::new(BookId::from_uuid(Uuid::nil()), "", "", BookSource::Epub, vec![]),
 ///     Err(BookError::EmptyTitle)
 /// ));
+///
+/// // Chapters can be renamed; a blank title leaves the chapter untitled.
+/// let mut book = book;
+/// book.rename_chapter(ChapterIdx::new(0), Some("  The Beginning "))?;
+/// assert_eq!(book.chapters()[0].title(), Some("The Beginning"));
+/// book.rename_chapter(ChapterIdx::new(0), Some("   "))?;
+/// assert_eq!(book.chapters()[0].title(), None);
+/// assert_eq!(
+///     book.rename_chapter(ChapterIdx::new(5), Some("x")),
+///     Err(BookError::UnknownChapter(ChapterIdx::new(5)))
+/// );
 /// # Ok::<(), BookError>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,5 +269,52 @@ impl Book {
     #[must_use]
     pub fn chapters(&self) -> &[Chapter] {
         &self.chapters
+    }
+
+    /// Returns how many words the book's chapter bodies hold in total
+    /// (titles aren't counted). Walks every body; see
+    /// [`Chapter::word_count`] on storing it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::book::{Book, BookSource, Chapter};
+    /// use domain::ids::BookId;
+    /// use uuid::Uuid;
+    ///
+    /// let book = Book::new(
+    ///     BookId::from_uuid(Uuid::nil()),
+    ///     "Two Chapters",
+    ///     "",
+    ///     BookSource::Epub,
+    ///     vec![
+    ///         Chapter::new(Some("One"), "Once upon a time.".to_owned())?,
+    ///         Chapter::new(None, "The end.".to_owned())?,
+    ///     ],
+    /// )?;
+    /// assert_eq!(book.word_count(), 6);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn word_count(&self) -> usize {
+        self.chapters.iter().map(Chapter::word_count).sum()
+    }
+
+    /// Renames the chapter at `chapter`. `title` is trimmed; a blank or `None`
+    /// title leaves the chapter untitled.
+    ///
+    /// # Errors
+    /// [`BookError::UnknownChapter`] if there is no such chapter.
+    pub fn rename_chapter(
+        &mut self,
+        chapter: ChapterIdx,
+        title: Option<&str>,
+    ) -> Result<(), BookError> {
+        let target = usize::try_from(chapter.get())
+            .ok()
+            .and_then(|i| self.chapters.get_mut(i))
+            .ok_or(BookError::UnknownChapter(chapter))?;
+        target.set_title(title);
+        Ok(())
     }
 }

@@ -1,6 +1,11 @@
 //! `StartFinalizeAudiobook` / `RunFinalizeAudiobook`: builds an `M4bSpec` and
-//! writes it via `M4bWriter`, producing a `FinalizedAudio`.
+//! writes it via `M4bWriter`, producing a `FinalizedAudio`, then marks the
+//! transcript finalized and deletes its clips — the m4b is the finished
+//! product from then on.
 
+use std::sync::Mutex;
+
+use async_trait::async_trait;
 use domain::{
     finalized_audio::{FinalizedAudio, FinalizedAudioError},
     ids::{BookId, ClipRef, JobId, TranscriptId},
@@ -10,7 +15,9 @@ use domain::{
 
 use crate::ports::{
     jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError},
-    media::{ClipStore, ClipStoreError, M4bWriter, M4bWriterError},
+    media::{
+        ClipStore, ClipStoreError, M4bWriter, M4bWriterError, MuxClip, MuxControl, MuxProgress,
+    },
     persistence::{
         BookRepository, BookRepositoryError, FinalizedAudioRepository,
         FinalizedAudioRepositoryError, TranscriptRepository, TranscriptRepositoryError,
@@ -105,6 +112,15 @@ pub enum RunFinalizeAudiobookError {
     /// No book has the given id.
     #[error("no such book: {0}")]
     BookNotFound(BookId),
+    /// The transcript was already finalized; its clips are gone, so there is
+    /// nothing to build an m4b from.
+    #[error("transcript {0} has already been finalized")]
+    AlreadyFinalized(TranscriptId),
+    /// The transcript was edited while its m4b was being written, so the
+    /// m4b doesn't match it. Nothing is finalized; finalizing again builds
+    /// one that does.
+    #[error("transcript {0} changed while it was being finalized")]
+    TranscriptChanged(TranscriptId),
     /// The job wasn't in a state `RunFinalizeAudiobook` could transition
     /// from.
     #[error(transparent)]
@@ -116,7 +132,7 @@ pub enum RunFinalizeAudiobookError {
     /// The job repository failed to read or save the job.
     #[error(transparent)]
     Jobs(#[from] JobRepositoryError),
-    /// The transcript repository failed to read the transcript.
+    /// The transcript repository failed to read or save the transcript.
     #[error(transparent)]
     Transcripts(#[from] TranscriptRepositoryError),
     /// The book repository failed to read the transcript's book.
@@ -158,7 +174,7 @@ where
     L: ClipStore,
     W: M4bWriter,
     F: FinalizedAudioRepository,
-    J: JobRepository,
+    J: JobRepository + Sync,
 {
     /// Creates the use case over `transcripts`, `books`, `clips`, `writer`,
     /// `audio`, and `jobs`.
@@ -177,21 +193,22 @@ where
     /// fetches `transcript` and its book, builds an [`M4bSpec`] from their
     /// chapter boundaries, resolves every segment's clip to a handle, muxes
     /// them via [`M4bWriter::write`], and persists the resulting
-    /// [`FinalizedAudio`].
+    /// [`FinalizedAudio`]. Then marks the transcript finalized
+    /// ([`domain::transcript::Transcript::mark_finalized`]) and deletes
+    /// every segment's clip: the m4b is the finished product, and the
+    /// transcript's text stays readable but its audio can no longer be
+    /// edited. Deleting clips is best-effort — a clip that fails to delete
+    /// is left on disk rather than failing a job whose m4b is already done.
     ///
-    /// Always a full rebuild — every call re-muxes every clip from scratch,
-    /// never a partial splice of just what changed since a previous
-    /// finalize (see `docs/architecture.md`'s Decisions).
-    ///
-    /// Reports [`domain::job::Progress`] the same way
-    /// [`super::analyze_segments::RunAnalyzeSegments`] does: one tick per
-    /// segment as its clip handle is resolved, plus one final tick for the
-    /// mux/write step itself — the mux is often the slowest part (ffmpeg
-    /// re-encoding every clip), so without that last tick the UI would sit
-    /// at "done" while still waiting on it. Checks `job`'s own stored state
-    /// as each tick lands, so a concurrent
-    /// [`super::super::job_control::CancelJob`] stops this before the next
-    /// step — returning `Ok(None)` in that case, leaving `job`'s state
+    /// Reports [`domain::job::Progress`] in segments whose audio has been
+    /// encoded, as the writer reports them, plus one final unit for writing
+    /// the finished file — so the total is the segment count plus one.
+    /// Resolving clip handles is not counted, and neither is each segment
+    /// landing in the file: both are quick, and the encode is where the
+    /// time goes. Checks `job`'s own stored state as each
+    /// report lands, so a concurrent
+    /// [`super::super::job_control::CancelJob`] makes the writer abandon
+    /// the mux — returning `Ok(None)` in that case, leaving `job`'s state
     /// exactly as `CancelJob` set it (this method never transitions a job
     /// away from [`JobState::Cancelled`]).
     ///
@@ -203,6 +220,7 @@ where
     /// # Examples
     ///
     /// ```
+    /// use domain::markup::Marks;
     /// use domain::book::{Book, BookSource, Chapter};
     /// use domain::duration::Millis;
     /// use domain::ids::{ChapterIdx, ClipRef, EngineId, SegmentId, VoiceId};
@@ -239,6 +257,8 @@ where
     ///     chapter: ChapterIdx::new(0),
     ///     speaker: SpeakerRef::Narrator,
     ///     text: "Once upon a time.".to_owned(),
+    ///     marks: Marks::none(),
+    ///     spoken: None,
     ///     render: Rendered {
     ///         voice: VoiceId::parse("en-US-Jenny")?,
     ///         utterance: Utterance::plain("Once upon a time."),
@@ -262,6 +282,20 @@ where
     /// assert_eq!(writer.last_write().unwrap().1, vec!["clip-0".to_owned()]);
     /// assert_eq!(audio.get(transcript_id).await?.unwrap(), finalized);
     /// assert_eq!(jobs.get(job_id).await?.unwrap().state(), &JobState::Succeeded);
+    ///
+    /// // The transcript is now read-only, and its clips are gone.
+    /// use app::ports::{media::ClipStore, persistence::TranscriptRepository};
+    /// assert!(transcripts.get(transcript_id).await?.unwrap().is_finalized());
+    /// assert_eq!(clips.get(clip).await?, None);
+    ///
+    /// // So it can't be finalized again.
+    /// let again = ids.new_job_id();
+    /// jobs.save(&Job::new(again, JobKind::FinalizeAudiobook)).await?;
+    /// let err = RunFinalizeAudiobook::new(&transcripts, &books, &clips, &writer, &audio, &jobs)
+    ///     .run(again, transcript_id)
+    ///     .await;
+    /// assert!(err.is_err());
+    /// assert!(matches!(jobs.get(again).await?.unwrap().state(), JobState::Failed { .. }));
     /// # Ok(())
     /// # }
     /// ```
@@ -297,29 +331,6 @@ where
         result
     }
 
-    /// Re-fetches `job_id`'s current stored state and, unless it's already
-    /// been [`JobState::Cancelled`] out from under this run, advances it to
-    /// `progress` and persists the result. See
-    /// `RunGenerateAudiobook::advance_progress` for why this re-fetches
-    /// rather than mutating a long-lived local `Job`.
-    async fn advance_progress(
-        &self,
-        job_id: JobId,
-        progress: Progress,
-    ) -> Result<Option<Job>, RunFinalizeAudiobookError> {
-        let mut current = self
-            .jobs
-            .get(job_id)
-            .await?
-            .ok_or(RunFinalizeAudiobookError::JobNotFound(job_id))?;
-        if matches!(current.state(), JobState::Cancelled) {
-            return Ok(None);
-        }
-        current.advance(progress)?;
-        self.jobs.save(&current).await?;
-        Ok(Some(current))
-    }
-
     async fn finalize(
         &self,
         job: &mut Job,
@@ -331,63 +342,175 @@ where
             .get(transcript_id)
             .await?
             .ok_or(RunFinalizeAudiobookError::TranscriptNotFound(transcript_id))?;
+        if transcript.is_finalized() {
+            return Err(RunFinalizeAudiobookError::AlreadyFinalized(transcript_id));
+        }
         let book = self
             .books
             .get(transcript.book())
             .await?
             .ok_or(RunFinalizeAudiobookError::BookNotFound(transcript.book()))?;
 
-        let spec = M4bSpec::build(&transcript, book.chapters());
+        let spec =
+            M4bSpec::build(&transcript, book.chapters()).with_tags(book.title(), book.author());
 
-        // `+ 1` for the mux/write step below — otherwise invisible to
-        // progress reporting, and often the slowest part.
-        let total = u32::try_from(transcript.segments().len() + 1)
+        // `+ 1` for writing the finished file once every segment's audio is
+        // encoded.
+        let segments = u32::try_from(transcript.segments().len())
             .expect("a book has far fewer than u32::MAX segments");
-        let Some(started) = self
-            .advance_progress(job_id, Progress::new(0, total)?)
-            .await?
+        let total = segments
+            .checked_add(1)
+            .expect("a book has far fewer than u32::MAX segments");
+        let Some(started) = advance_progress(&self.jobs, job_id, Progress::new(0, total)?).await?
         else {
             return Ok(None);
         };
         *job = started;
 
         let mut clips = Vec::with_capacity(transcript.segments().len());
-        for (index, segment) in transcript.segments().iter().enumerate() {
+        for segment in transcript.segments() {
             let handle = self
                 .clips
                 .get(segment.render.clip)
                 .await?
                 .ok_or(RunFinalizeAudiobookError::ClipMissing(segment.render.clip))?;
-            clips.push(handle);
-
-            let completed =
-                u32::try_from(index + 1).expect("a book has far fewer than u32::MAX segments");
-            let Some(updated) = self
-                .advance_progress(job_id, Progress::new(completed, total)?)
-                .await?
-            else {
-                return Ok(None);
-            };
-            *job = updated;
+            clips.push(MuxClip {
+                handle,
+                duration: segment.render.duration,
+            });
         }
 
-        let path = self.writer.write(transcript_id, &spec, &clips).await?;
+        let reporter = MuxReporter {
+            jobs: &self.jobs,
+            job_id,
+            segments,
+            failure: Mutex::new(None),
+        };
+        let written = self
+            .writer
+            .write(transcript_id, &spec, &clips, &reporter)
+            .await?;
+        if let Some(error) = reporter.take_failure() {
+            return Err(error);
+        }
+        let Some(path) = written else {
+            // The reporter saw the job cancelled and told the writer to stop.
+            return Ok(None);
+        };
 
-        let Some(updated) = self
-            .advance_progress(job_id, Progress::new(total, total)?)
-            .await?
+        let Some(updated) =
+            advance_progress(&self.jobs, job_id, Progress::new(total, total)?).await?
         else {
-            // Cancelled right as the mux finished — the write already
-            // happened (wasted work, same coarse-cancellation tradeoff
-            // `RunGenerateAudiobook`'s fan-out accepts), but don't persist
-            // a `FinalizedAudio` over a job that's now `Cancelled`.
+            // Cancelled right as the mux finished — the file is written, but
+            // don't persist a `FinalizedAudio` over a job that's now
+            // `Cancelled`.
             return Ok(None);
         };
         *job = updated;
 
-        let finalized = FinalizedAudio::new(&transcript, &path)?;
+        // Re-fetched rather than reusing `transcript`: saving the finalized
+        // flag from that copy would undo any edit made during the write.
+        let mut current = self
+            .transcripts
+            .get(transcript_id)
+            .await?
+            .ok_or(RunFinalizeAudiobookError::TranscriptNotFound(transcript_id))?;
+        if current.revision() != transcript.revision() {
+            return Err(RunFinalizeAudiobookError::TranscriptChanged(transcript_id));
+        }
+
+        let finalized = FinalizedAudio::new(&current, &path)?;
         self.audio.save(&finalized).await?;
+        current.mark_finalized();
+        self.transcripts.save(&current).await?;
+
+        for segment in current.segments() {
+            // Best-effort: the m4b is done, so a clip that won't delete is
+            // only wasted disk, not a reason to fail the job.
+            let _ = self.clips.delete(segment.render.clip).await;
+        }
         Ok(Some(finalized))
+    }
+}
+
+/// Re-fetches `job_id`'s current stored state and, unless it's already been
+/// [`JobState::Cancelled`] out from under this run, advances it to
+/// `progress` and persists the result. See
+/// `RunGenerateAudiobook::advance_progress` for why this re-fetches rather
+/// than mutating a long-lived local `Job`.
+async fn advance_progress<J: JobRepository>(
+    jobs: &J,
+    job_id: JobId,
+    progress: Progress,
+) -> Result<Option<Job>, RunFinalizeAudiobookError> {
+    let mut current = jobs
+        .get(job_id)
+        .await?
+        .ok_or(RunFinalizeAudiobookError::JobNotFound(job_id))?;
+    if matches!(current.state(), JobState::Cancelled) {
+        return Ok(None);
+    }
+    current.advance(progress)?;
+    jobs.save(&current).await?;
+    Ok(Some(current))
+}
+
+/// Turns the writer's "this many clips encoded" reports into job progress,
+/// and tells the writer to stop once the job has been cancelled.
+struct MuxReporter<'a, J> {
+    jobs: &'a J,
+    job_id: JobId,
+    /// How many segments the transcript has; the job's total is one more.
+    segments: u32,
+    /// The first error hit while saving progress. The writer is told to
+    /// stop, and `finalize` returns this once it has.
+    failure: Mutex<Option<RunFinalizeAudiobookError>>,
+}
+
+impl<J> MuxReporter<'_, J> {
+    fn take_failure(&self) -> Option<RunFinalizeAudiobookError> {
+        self.failure
+            .lock()
+            .expect("nothing panics while holding this lock")
+            .take()
+    }
+}
+
+impl<J: JobRepository + Sync> MuxReporter<'_, J> {
+    /// Remembers `error` for `finalize` to return, and stops the writer.
+    fn fail(&self, error: RunFinalizeAudiobookError) -> MuxControl {
+        self.failure
+            .lock()
+            .expect("nothing panics while holding this lock")
+            .get_or_insert(error);
+        MuxControl::Stop
+    }
+}
+
+#[async_trait]
+impl<J: JobRepository + Sync> MuxProgress for MuxReporter<'_, J> {
+    async fn clips_encoded(&self, count: usize) -> MuxControl {
+        let completed = u32::try_from(count).unwrap_or(u32::MAX).min(self.segments);
+        let advanced = match Progress::new(completed, self.segments + 1) {
+            Ok(progress) => advance_progress(self.jobs, self.job_id, progress).await,
+            Err(error) => Err(error.into()),
+        };
+        match advanced {
+            Ok(Some(_)) => MuxControl::Continue,
+            Ok(None) => MuxControl::Stop,
+            Err(error) => self.fail(error),
+        }
+    }
+
+    /// Writing the file is one unit of progress however many clips are in
+    /// it so far, so this saves nothing; it only notices a cancel.
+    async fn clips_written(&self, _count: usize) -> MuxControl {
+        match self.jobs.get(self.job_id).await {
+            Ok(Some(job)) if matches!(job.state(), JobState::Cancelled) => MuxControl::Stop,
+            Ok(Some(_)) => MuxControl::Continue,
+            Ok(None) => self.fail(RunFinalizeAudiobookError::JobNotFound(self.job_id)),
+            Err(error) => self.fail(error.into()),
+        }
     }
 }
 
@@ -406,7 +529,8 @@ mod tests {
     use super::{RunFinalizeAudiobook, RunFinalizeAudiobookError};
     use crate::{
         ports::{
-            jobs::JobRepository,
+            jobs::{JobRepository, JobRepositoryError},
+            media::{M4bWriter, M4bWriterError, MuxClip, MuxControl, MuxProgress},
             persistence::{
                 FinalizedAudioRepository, TranscriptRepository, TranscriptRepositoryError,
             },
@@ -429,6 +553,8 @@ mod tests {
             chapter: ChapterIdx::new(0),
             speaker: SpeakerRef::Narrator,
             text: "Hello, world!".to_owned(),
+            marks: domain::markup::Marks::none(),
+            spoken: None,
             render: Rendered {
                 voice: VoiceId::parse("en-US-Jenny").unwrap(),
                 utterance: Utterance::plain("Hello, world!"),
@@ -642,6 +768,13 @@ mod tests {
             self.inner.find_by_book(book).await
         }
 
+        async fn list_summaries(
+            &self,
+        ) -> Result<Vec<crate::ports::persistence::TranscriptSummary>, TranscriptRepositoryError>
+        {
+            self.inner.list_summaries().await
+        }
+
         async fn delete(&self, id: TranscriptId) -> Result<(), TranscriptRepositoryError> {
             self.inner.delete(id).await
         }
@@ -690,6 +823,202 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(outcome, None);
+        assert_eq!(
+            jobs.get(job_id).await.unwrap().unwrap().state(),
+            &JobState::Cancelled,
+        );
+        assert!(audio.get(transcript_id).await.unwrap().is_none());
+    }
+
+    /// Wraps an [`InMemoryJobRepository`], recording the progress of every
+    /// running job saved through it.
+    struct RecordingJobRepository<'a> {
+        inner: &'a InMemoryJobRepository,
+        seen: std::sync::Mutex<Vec<(u32, u32)>>,
+    }
+
+    impl JobRepository for RecordingJobRepository<'_> {
+        async fn save(&self, job: &Job) -> Result<(), JobRepositoryError> {
+            if let JobState::Running { progress } = job.state() {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((progress.completed(), progress.total()));
+            }
+            self.inner.save(job).await
+        }
+
+        async fn get(&self, id: JobId) -> Result<Option<Job>, JobRepositoryError> {
+            self.inner.get(id).await
+        }
+
+        async fn list(&self) -> Result<Vec<crate::ports::jobs::JobRecord>, JobRepositoryError> {
+            self.inner.list().await
+        }
+
+        async fn delete(&self, id: JobId) -> Result<(), JobRepositoryError> {
+            self.inner.delete(id).await
+        }
+    }
+
+    fn three_segment_transcript(
+        id: TranscriptId,
+        book: domain::ids::BookId,
+        clips: [domain::ids::ClipRef; 3],
+    ) -> Transcript {
+        let segments = clips
+            .into_iter()
+            .zip(0..)
+            .map(|(clip, index)| Segment {
+                id: SegmentId::new(index),
+                chapter: ChapterIdx::new(0),
+                speaker: SpeakerRef::Narrator,
+                text: "Hello, world!".to_owned(),
+                marks: domain::markup::Marks::none(),
+                spoken: None,
+                render: Rendered {
+                    voice: VoiceId::parse("en-US-Jenny").unwrap(),
+                    utterance: Utterance::plain("Hello, world!"),
+                    clip,
+                    duration: Millis::new(1000),
+                },
+            })
+            .collect();
+        Transcript::new(
+            id,
+            book,
+            EngineId::parse("azure-tts").unwrap(),
+            vec![],
+            segments,
+        )
+        .unwrap()
+    }
+
+    /// Seeds a one-chapter book and a three-segment transcript of it, with
+    /// every clip present in `clips`.
+    fn seed_three_segments(
+        ids: &SequentialIds,
+        books: &InMemoryBookRepository,
+        clips: &InMemoryClipStore,
+        transcripts: &InMemoryTranscriptRepository,
+    ) -> TranscriptId {
+        let book_id = ids.new_book_id();
+        books.seed(
+            Book::new(
+                book_id,
+                "Title",
+                "Author",
+                BookSource::Epub,
+                vec![Chapter::new(None, "Body".to_owned()).unwrap()],
+            )
+            .unwrap(),
+        );
+        let refs = [ids.new_clip_ref(), ids.new_clip_ref(), ids.new_clip_ref()];
+        for (index, clip) in refs.iter().enumerate() {
+            clips.seed(*clip, format!("clip-{index}"));
+        }
+        let transcript_id = ids.new_transcript_id();
+        transcripts.seed(three_segment_transcript(transcript_id, book_id, refs));
+        transcript_id
+    }
+
+    #[tokio::test]
+    async fn run_reports_progress_as_the_writer_encodes_clips() {
+        let transcripts = InMemoryTranscriptRepository::default();
+        let books = InMemoryBookRepository::default();
+        let clips = InMemoryClipStore::default();
+        let writer = FakeM4bWriter::default();
+        let audio = InMemoryFinalizedAudioRepository::default();
+        let inner_jobs = InMemoryJobRepository::default();
+        let jobs = RecordingJobRepository {
+            inner: &inner_jobs,
+            seen: std::sync::Mutex::default(),
+        };
+        let ids = SequentialIds::default();
+        let transcript_id = seed_three_segments(&ids, &books, &clips, &transcripts);
+
+        let job_id = ids.new_job_id();
+        inner_jobs
+            .save(&Job::new(job_id, JobKind::FinalizeAudiobook))
+            .await
+            .unwrap();
+
+        RunFinalizeAudiobook::new(&transcripts, &books, &clips, &writer, &audio, &jobs)
+            .run(job_id, transcript_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // `Job::start` (0/0), the first tick, one per clip encoded, then
+        // the last unit once the file is written.
+        assert_eq!(
+            *jobs.seen.lock().unwrap(),
+            vec![(0, 0), (0, 4), (1, 4), (2, 4), (3, 4), (4, 4)],
+        );
+        assert_eq!(
+            inner_jobs.get(job_id).await.unwrap().unwrap().state(),
+            &JobState::Succeeded,
+        );
+    }
+
+    /// An [`M4bWriter`] that cancels `job_id` partway through, the way a
+    /// concurrent `CancelJob` would while ffmpeg is running, and records
+    /// what its progress hook answered.
+    struct CancelledMidMuxWriter<'a> {
+        jobs: &'a InMemoryJobRepository,
+        job_id: JobId,
+        answers: std::sync::Mutex<Vec<MuxControl>>,
+    }
+
+    impl M4bWriter for CancelledMidMuxWriter<'_> {
+        async fn write(
+            &self,
+            _transcript: TranscriptId,
+            _spec: &domain::m4b::M4bSpec,
+            _clips: &[MuxClip],
+            progress: &dyn MuxProgress,
+        ) -> Result<Option<String>, M4bWriterError> {
+            let first = progress.clips_encoded(1).await;
+            let mut job = self.jobs.get(self.job_id).await.unwrap().unwrap();
+            job.cancel().unwrap();
+            self.jobs.save(&job).await.unwrap();
+            let second = progress.clips_encoded(2).await;
+            self.answers.lock().unwrap().extend([first, second]);
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn run_tells_the_writer_to_stop_once_the_job_is_cancelled_mid_mux() {
+        let transcripts = InMemoryTranscriptRepository::default();
+        let books = InMemoryBookRepository::default();
+        let clips = InMemoryClipStore::default();
+        let audio = InMemoryFinalizedAudioRepository::default();
+        let jobs = InMemoryJobRepository::default();
+        let ids = SequentialIds::default();
+        let transcript_id = seed_three_segments(&ids, &books, &clips, &transcripts);
+
+        let job_id = ids.new_job_id();
+        jobs.save(&Job::new(job_id, JobKind::FinalizeAudiobook))
+            .await
+            .unwrap();
+        let writer = CancelledMidMuxWriter {
+            jobs: &jobs,
+            job_id,
+            answers: std::sync::Mutex::default(),
+        };
+
+        let outcome =
+            RunFinalizeAudiobook::new(&transcripts, &books, &clips, &writer, &audio, &jobs)
+                .run(job_id, transcript_id)
+                .await
+                .unwrap();
+
+        assert_eq!(outcome, None);
+        assert_eq!(
+            *writer.answers.lock().unwrap(),
+            vec![MuxControl::Continue, MuxControl::Stop],
+        );
         assert_eq!(
             jobs.get(job_id).await.unwrap().unwrap().state(),
             &JobState::Cancelled,

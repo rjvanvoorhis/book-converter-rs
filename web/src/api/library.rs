@@ -24,12 +24,167 @@ pub struct Book {
     pub links: Vec<Link>,
 }
 
-pub async fn list_books() -> Result<Vec<Book>, ApiError> {
-    get::<Collection<Book>>("/books").await.map(|c| c.data)
+/// One transcript in a [`BookSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct BookTranscript {
+    pub id: String,
+    pub revision: u64,
+    /// Finalizing ended editing (the clips are gone).
+    pub finalized: bool,
+    /// The revision the m4b was written at; current when it equals
+    /// `revision`.
+    pub m4b_revision: Option<u64>,
+}
+
+impl BookTranscript {
+    /// Whether this transcript has an m4b written at its current revision.
+    #[must_use]
+    pub fn has_current_m4b(&self) -> bool {
+        self.m4b_revision == Some(self.revision)
+    }
+}
+
+/// A `GET /books` item: identity, size, and pipeline facts. No chapter
+/// bodies — `get_book` has those.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct BookSummary {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub source: String,
+    pub chapters: usize,
+    pub words: usize,
+    pub speakers_detected: bool,
+    pub transcripts: Vec<BookTranscript>,
+    /// The transcript whose audio is in the audiobook library.
+    pub in_library: Option<String>,
+    /// The audiobook library work this book was imported from (a
+    /// `LibraryEbook::id`); its audio is published beside that work.
+    #[serde(default)]
+    pub library_work: Option<String>,
+}
+
+/// How far through the pipeline a book has got, summarizing a
+/// [`BookSummary`]'s facts as the furthest step any of its transcripts
+/// reached. Declared in pipeline order, so `Ord` compares progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BookStage {
+    /// Extracted text only.
+    Extracted,
+    /// Speakers detected, nothing generated.
+    SpeakersFound,
+    /// At least one transcript, no m4b.
+    Generated,
+    /// The only m4b(s) predate the transcript's latest edits.
+    StaleM4b,
+    /// A transcript has a current m4b.
+    Finalized,
+    /// The book's audio is in the audiobook library.
+    InLibrary,
+}
+
+impl BookStage {
+    /// Every stage, in pipeline order.
+    pub const ALL: [Self; 6] = [
+        Self::Extracted,
+        Self::SpeakersFound,
+        Self::Generated,
+        Self::StaleM4b,
+        Self::Finalized,
+        Self::InLibrary,
+    ];
+
+    /// A stable key, for filter state.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Extracted => "extracted",
+            Self::SpeakersFound => "speakers",
+            Self::Generated => "generated",
+            Self::StaleM4b => "stale",
+            Self::Finalized => "finalized",
+            Self::InLibrary => "library",
+        }
+    }
+}
+
+impl BookSummary {
+    /// The furthest stage this book has reached.
+    #[must_use]
+    pub fn stage(&self) -> BookStage {
+        if self.in_library.is_some() {
+            BookStage::InLibrary
+        } else if self.transcripts.iter().any(BookTranscript::has_current_m4b) {
+            BookStage::Finalized
+        } else if self.transcripts.iter().any(|t| t.m4b_revision.is_some()) {
+            BookStage::StaleM4b
+        } else if !self.transcripts.is_empty() {
+            BookStage::Generated
+        } else if self.speakers_detected {
+            BookStage::SpeakersFound
+        } else {
+            BookStage::Extracted
+        }
+    }
+}
+
+/// The server's largest `GET /books` page.
+const BOOKS_PER_PAGE: usize = 200;
+
+/// Every book's summary, in title order, fetched a page at a time.
+///
+/// The Library page filters, counts and selects over the whole list in the
+/// browser, so it needs all of it; each request is one bounded page of
+/// summaries (no chapter text), and a summary is a few hundred bytes.
+pub async fn list_books() -> Result<Vec<BookSummary>, ApiError> {
+    let mut books = Vec::new();
+    for page in 1.. {
+        let fetched = get::<Collection<BookSummary>>(&format!(
+            "/books?page={page}&per_page={BOOKS_PER_PAGE}"
+        ))
+        .await?;
+        let done = fetched.data.len() < BOOKS_PER_PAGE;
+        books.extend(fetched.data);
+        if done || books.len() >= fetched.total {
+            break;
+        }
+    }
+    Ok(books)
 }
 
 pub async fn get_book(id: &str) -> Result<Book, ApiError> {
     get(&format!("/books/{id}")).await
+}
+
+/// A chapter's position and title, without its body.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChapterTitle {
+    pub index: u32,
+    pub title: Option<String>,
+}
+
+pub async fn list_chapter_titles(book: &str) -> Result<Vec<ChapterTitle>, ApiError> {
+    get::<Collection<ChapterTitle>>(&format!("/books/{book}/chapters"))
+        .await
+        .map(|c| c.data)
+}
+
+#[derive(Serialize)]
+struct RenameChapterRequest<'a> {
+    title: Option<&'a str>,
+}
+
+/// Renames a chapter; a blank or `None` title leaves it untitled.
+pub async fn rename_chapter(
+    book: &str,
+    index: u32,
+    title: Option<&str>,
+) -> Result<ChapterTitle, ApiError> {
+    put(
+        &format!("/books/{book}/chapters/{index}"),
+        &RenameChapterRequest { title },
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

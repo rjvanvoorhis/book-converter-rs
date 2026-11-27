@@ -3,6 +3,7 @@ use app::ports::persistence::FinalizedAudioRepository;
 use domain::duration::Millis;
 use domain::finalized_audio::FinalizedAudio;
 use domain::ids::{ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
+use domain::markup::Marks;
 use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript};
 use domain::utterances::Utterance;
 use uuid::Uuid;
@@ -13,6 +14,8 @@ fn one_segment_transcript(id: TranscriptId) -> Transcript {
         chapter: ChapterIdx::new(0),
         speaker: SpeakerRef::Narrator,
         text: "Hello, world!".to_owned(),
+        marks: Marks::none(),
+        spoken: None,
         render: Rendered {
             voice: VoiceId::parse("en-US-Jenny").unwrap(),
             utterance: Utterance::plain("Hello, world!"),
@@ -52,6 +55,7 @@ async fn finalized_audio_round_trips_and_tracks_staleness() {
             one_segment_transcript(transcript_id).segments()[0]
                 .render
                 .clone(),
+            None,
         )
         .unwrap();
     assert!(reloaded.is_stale_for(&edited));
