@@ -69,8 +69,11 @@ impl TextDecorator for MarkDecorator {
     fn decorate_preformat_cont(&self) -> Tag {
         Tag::Plain
     }
-    fn decorate_image(&mut self, _src: &str, title: &str) -> (String, Tag) {
-        (title.to_owned(), Tag::Plain)
+    /// Images contribute no text. Their alt text is not part of the prose
+    /// a narrator reads, and retail epubs often fill it with a placeholder
+    /// (one publisher writes `alt="Images"` on every decorative image).
+    fn decorate_image(&mut self, _src: &str, _title: &str) -> (String, Tag) {
+        (String::new(), Tag::Plain)
     }
     fn header_prefix(&self, _: usize) -> String {
         String::new()
@@ -262,6 +265,15 @@ mod tests {
             assert!(!text.contains(bad), "{bad} in {text:?}");
         }
         assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn images_contribute_no_text() {
+        let (text, _) = to_marked_text(
+            r#"<figure><img alt="Images" src="a.jpg"/><figcaption/></figure><p>Take a <img alt="logo" src="b.jpg"/> look.</p>"#,
+        )
+        .unwrap();
+        assert_eq!(text, "Take a look.");
     }
 
     #[test]

@@ -1398,8 +1398,9 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
   selects the parts; each body then goes through the shared
   `html::to_marked_text` (moved out of the epub extractor, unchanged), so
   italics become marks and paragraphs follow the epub rules. An image-only
-  chapter is dropped rather than failing the extraction (unlike epub, where
-  an empty spine item still fails it). The single-chapter fallback (no
+  chapter is dropped rather than failing the extraction (epub now does the
+  same for an empty spine item; see "Epub extraction skips textless spine
+  items" below). The single-chapter fallback (no
   `div.userstuff` child of `#chapters`: the whole element is one untitled
   chapter) is unverified against a real one-chapter download. `----`
   scene-break paragraphs pass through as text, as `* * *` does from epubs.
@@ -1941,6 +1942,30 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
     line, has a Tag filter ("All tags", "Untagged", then each tag), and the
     selection bar's "Add tag" menu tags every selected book, one request
     per book.
+
+- **Epub extraction skips textless spine items, the copyright page and
+  publisher ads, and never reads image alt text.** Driven by a retail epub (*The Shadow of Kyoshi*, Amulet Books)
+  that would not import: its cover page is an SVG image and nothing else,
+  so its chapter body was empty, `Chapter::new` refused it, and the whole
+  extraction failed. The publisher also sets `alt="Images"` on every
+  decorative image, which came through as a paragraph reading "Images" on
+  the title page, the foreword and the back cover. Now
+  `html::to_marked_text`'s decorator writes nothing for an image (alt text
+  is not prose a narrator reads; this applies to AO3 too), and the epub
+  extractor skips a spine item whose text is empty, as the AO3 extractor
+  already did for an image-only chapter. A book whose every spine item is
+  empty still fails, at `Book::new` (no chapters).
+  The copyright page and publisher ads are dropped too (user's choice; the
+  foreword and acknowledgments are kept). A page is a copyright page when
+  its `<body>`/`<section>` carries `epub:type="copyright-page"`, or its toc
+  title starts with "Copyright" (for epubs with no semantics). A page is an
+  ad when it is not in the toc and its only `epub:type` is generic
+  `backmatter`: acknowledgments, an afterword or an author's note say what
+  they are or are listed, and unlisted *front* matter (an untitled
+  foreword) is kept. `scraper` reads the semantics. Of the 134 epubs in
+  Downloads only this book carries any of these markers, and the change
+  removes exactly its two pages; an ad in an epub with no semantics is
+  still extracted.
 
 ## Open questions
 
