@@ -154,6 +154,8 @@ pub struct BookOverview {
     pub author: String,
     /// [`Book::source`].
     pub source: BookSource,
+    /// [`Book::tags`].
+    pub tags: Vec<String>,
     /// How many chapters the book has.
     pub chapters: u64,
     /// [`Book::word_count`], as recorded when the book was saved.
@@ -188,6 +190,10 @@ pub struct TranscriptOverview {
     /// The transcript revision its m4b was written at, if it has one. The
     /// m4b is current when this equals `summary.revision`.
     pub m4b_revision: Option<u64>,
+    /// When the transcript was first saved (when it was generated), in
+    /// milliseconds since the Unix epoch, as the store recorded it. `None`
+    /// for a transcript saved before the store recorded this.
+    pub created_ms: Option<u64>,
 }
 
 /// An opaque failure from a [`BookOverviews`]' backing store.

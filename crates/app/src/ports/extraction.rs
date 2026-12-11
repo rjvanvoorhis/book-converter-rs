@@ -62,6 +62,10 @@ pub struct ExtractedBook {
     pub author: String,
     /// The book's chapters, in order.
     pub chapters: Vec<ExtractedChapter>,
+    /// Labels the source itself files the book under (an AO3 work's
+    /// fandoms); they become the book's first tags. Empty for a source
+    /// that has none.
+    pub tags: Vec<String>,
 }
 
 /// An opaque failure from a [`BookExtractor`].

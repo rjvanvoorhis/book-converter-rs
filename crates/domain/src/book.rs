@@ -208,6 +208,7 @@ pub struct Book {
     author: String,
     source: BookSource,
     chapters: Vec<Chapter>,
+    tags: Vec<String>,
 }
 
 impl Book {
@@ -238,7 +239,60 @@ impl Book {
             author: author.to_owned(),
             source,
             chapters,
+            tags: Vec::new(),
         })
+    }
+
+    /// Returns the book's tags: free-text labels for grouping books, in
+    /// alphabetical order (ignoring case). A new book has none.
+    #[must_use]
+    pub fn tags(&self) -> &[String] {
+        &self.tags
+    }
+
+    /// Replaces the book's tags with `tags`, normalized rather than
+    /// rejected: each is trimmed and its inner whitespace collapsed, blank
+    /// ones are dropped, a tag equal to an earlier one ignoring case is
+    /// dropped (the first spelling wins), and the result is sorted ignoring
+    /// case.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::book::{Book, BookSource, Chapter};
+    /// use domain::ids::BookId;
+    /// use uuid::Uuid;
+    ///
+    /// let chapter = Chapter::new(None, "Once upon a time.".to_owned())?;
+    /// let mut book = Book::new(BookId::from_uuid(Uuid::nil()), "A Tale", "", BookSource::Ao3, vec![chapter])?;
+    /// assert!(book.tags().is_empty());
+    ///
+    /// book.set_tags(["  Star   Trek ", "comfort read", "", "star trek", "Comfort Read"]);
+    /// assert_eq!(book.tags(), ["comfort read", "Star Trek"]);
+    ///
+    /// book.set_tags(Vec::<String>::new());
+    /// assert!(book.tags().is_empty());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn set_tags<I, S>(&mut self, tags: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut kept: Vec<(String, String)> = Vec::new();
+        for tag in tags {
+            let tag = tag
+                .as_ref()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let key = tag.to_lowercase();
+            if !tag.is_empty() && !kept.iter().any(|(k, _)| *k == key) {
+                kept.push((key, tag));
+            }
+        }
+        kept.sort();
+        self.tags = kept.into_iter().map(|(_, tag)| tag).collect();
     }
 
     /// Returns the book's identifier.

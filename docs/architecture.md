@@ -11,7 +11,7 @@ Everything long-running is a **job** executed by a worker; REST returns
 |---|---|
 | Jobs (worker-executed) | `ExtractBook`, `ExtractSpeakers`, `GenerateAudiobook`, `AnalyzeSegments`, `RegenerateSegments`, `CleanSegments`, `FinalizeAudiobook`, `UpdateBook`, `ExtendTranscript` |
 | Job control | `GetJob`, `ListJobs`, `CancelJob` |
-| Library | `GetBook`, `ListBooks`, series CRUD, `AddToSeries`, `Reorder` |
+| Library | `GetBook`, `ListBooks`, `SetBookTags`, series CRUD, `AddToSeries`, `Reorder` |
 | Audiobook library import | `ListLibraryEbooks`, `StartImportLibraryEbook` (fetch, then an ordinary `ExtractBook` job) |
 | Speakers | `ListSpeakers`, `RegisterSpeaker`, `LinkAlias`, `RenameSpeaker`, `MergeSpeakers`, `GetAttribution` |
 | Narration config | pronunciation dict CRUD, `ListEngines`, `ListVoices`, `RefreshVoices`, `AssignVoice`/`UnassignVoice`/`GetCasting` |
@@ -24,9 +24,11 @@ like an HTTP handler: use cases don't know who invoked them.
 ## Domain model
 
 **Book** **[done]**: id, title, author, `BookSource` (data only: `Folder |
-Epub | Ao3 | Url`), `Vec<Chapter>`. "Already extracted text" is just an existing
+Epub | Ao3 | Url`), `Vec<Chapter>`, tags. "Already extracted text" is just an existing
 `Book`. A book needs a non-empty title and at least one chapter; a chapter
-needs a non-empty body (title is optional).
+needs a non-empty body (title is optional). Tags are free-text labels with no
+kinds; `Book::set_tags` normalizes rather than rejects (trimmed, blanks
+dropped, unique ignoring case, sorted ignoring case).
 
 **Series** **[done]**: name; members are `Ordered(Vec<BookId>)` or `Unordered(BTreeSet<BookId>)`.
 Books are referenced by id (series can span authors).
@@ -1890,6 +1892,56 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
   call it, so a missing item can remain there. Items left missing by
   earlier runs are not swept.
 
+- **The Library page sorts in the browser; a transcript's generation time
+  is recorded by the store.** The page can order its books by title (the
+  server's order), author, word count, or when the book's newest audiobook
+  was generated. It already holds every summary (open question #10), so the
+  sort is client-side, applied after the filters, and `GET /books` gained no
+  sort parameter. The one missing fact was a generation date:
+  `SqliteStore` stamps `transcripts.created_at` on a transcript's first
+  save and never changes it, the same treatment as job times (no `Clock`
+  port, `domain::transcript::Transcript` unchanged). It surfaces as
+  `TranscriptOverview::created_ms` and `created_ms` on each `GET /books`
+  transcript. Transcripts saved before this have no time; their books sort
+  after every dated one in either direction. Tags are a filter, not a sort
+  order (next entry).
+
+- **Books carry plain tags, ours to edit; an AO3 import starts with the
+  work's fandoms.** Decided with the user: one flat set of free-text labels
+  per book, no kinds, used to filter the Library page (a book with several
+  tags has no single place in a tag-sorted list, so tags are not a sort
+  order).
+  - `domain`: `Book::tags()` / `Book::set_tags`. `Book::new` is unchanged
+    (a new book has no tags), so no call site moved. `set_tags` is a
+    normalizing setter, not a validating constructor: there is nothing a
+    caller could usefully do with a "blank tag" error. Two tags that differ
+    only in case are one tag *within a book*; across books nothing merges
+    them, and the web page groups them ignoring case.
+  - Fandom is not its own field. `ExtractedBook` gained `tags` (raw labels
+    the source files the book under), which `RunExtractBook` canonicalizes
+    and sets as the book's first tags. `adapter-extract`'s AO3 parser fills
+    it from the preface tag list's `Fandom:` row (one tag per link); epub
+    and folder sources leave it empty. Every other AO3 tag (rating,
+    warnings, relationships, characters, freeform) is still dropped. The
+    cost, accepted: once imported a fandom is indistinguishable from any
+    other tag, so a dedicated fandom column would need kinds added later.
+    **Not verified against a real AO3 download**: the `Fandom:` row's
+    markup is from memory of AO3's download template and is covered by a
+    hand-written fixture only.
+  - `UpdateBook` keeps the book's tags and ignores the new source's.
+  - `SetBookTags` (`app::use_cases::library`) over `BookRepository`: no new
+    port. `PUT /books/{id}/tags` (`{"tags": [...]}`, replaces the whole
+    set, answers with the normalized set; 404 for an unknown book).
+    `GET /books/{id}` and each `GET /books` item carry `tags`.
+  - `adapter-store`: tags are in the book's JSON and in a `tags` summary
+    column (a JSON array) so the listing never opens a book. A row saved
+    before tags has neither and reads as untagged; nothing is backfilled.
+  - Web: the book page lists tags (each a button that removes it) with an
+    "Add a tag" field; the Library page shows a book's tags under its meta
+    line, has a Tag filter ("All tags", "Untagged", then each tag), and the
+    selection bar's "Add tag" menu tags every selected book, one request
+    per book.
+
 ## Open questions
 
 1. Before finalize, a regenerated segment's old clip is orphaned on disk,
@@ -1971,3 +2023,8 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
     override could have changed. All 19 stored transcripts are narrator-only
     with one voice, so none is affected today.
 
+15. Tags have no rename or merge across books: fixing a tag's spelling
+    means removing it from each book and adding the new one. AO3 epubs
+    (and FanFicFare epubs) also name the fandom in their front matter, but
+    the epub extractor doesn't read it. The existing books were extracted
+    before tags and have none until tagged by hand.

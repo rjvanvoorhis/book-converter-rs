@@ -169,6 +169,7 @@ impl<E: BookExtractor, B: BookRepository, J: JobRepository, I: IdGenerator>
     /// let extractor = FakeBookExtractor::new(ExtractedBook {
     ///     title: "Dune".to_owned(),
     ///     author: "Frank Herbert".to_owned(),
+    ///     tags: vec!["Dune Series".to_owned()],
     ///     chapters: vec![ExtractedChapter { title: Some("Chapter 1".to_owned()), body: "It began...".to_owned(), marks: Vec::new() }],
     /// });
     ///
@@ -176,7 +177,10 @@ impl<E: BookExtractor, B: BookRepository, J: JobRepository, I: IdGenerator>
     ///     .run(job_id, ExtractionSource::Epub("/books/dune.epub".to_owned()))
     ///     .await?;
     ///
-    /// assert_eq!(books.get(book_id).await?.unwrap().title(), "Dune");
+    /// let book = books.get(book_id).await?.unwrap();
+    /// assert_eq!(book.title(), "Dune");
+    /// // What the source files the book under becomes its first tags.
+    /// assert_eq!(book.tags(), ["Dune Series"]);
     /// assert_eq!(jobs.get(job_id).await?.unwrap().state(), &JobState::Succeeded);
     /// # Ok(())
     /// # }
@@ -218,13 +222,14 @@ impl<E: BookExtractor, B: BookRepository, J: JobRepository, I: IdGenerator>
         let chapters = canonical_chapters::<RunExtractBookError>(extracted.chapters)?;
 
         let id = self.ids.new_book_id();
-        let book = Book::new(
+        let mut book = Book::new(
             id,
             &canonicalize(&extracted.title),
             &canonicalize(&extracted.author),
             source.book_source(),
             chapters,
         )?;
+        book.set_tags(extracted.tags.iter().map(|tag| canonicalize(tag)));
         self.books.save(&book).await?;
         Ok(id)
     }
@@ -275,6 +280,7 @@ mod tests {
         ExtractedBook {
             title: "Title".to_owned(),
             author: "Author".to_owned(),
+            tags: Vec::new(),
             chapters: vec![],
         }
     }
@@ -321,6 +327,7 @@ mod tests {
         let extractor = FakeBookExtractor::new(ExtractedBook {
             title: "Caf\u{00e9}, a Novel".to_owned(),
             author: "Author".to_owned(),
+            tags: Vec::new(),
             chapters: vec![crate::ports::extraction::ExtractedChapter {
                 title: Some("Chapter \u{2014} One".to_owned()),
                 body: "\u{201C}It\u{2019}s true\u{2026}\u{201D} she said.".to_owned(),
@@ -361,6 +368,7 @@ mod tests {
         let extractor = FakeBookExtractor::new(ExtractedBook {
             title: "Title".to_owned(),
             author: "Author".to_owned(),
+            tags: Vec::new(),
             chapters: vec![crate::ports::extraction::ExtractedChapter {
                 title: None,
                 body: "short".to_owned(),

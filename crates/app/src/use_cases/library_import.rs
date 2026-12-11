@@ -236,6 +236,7 @@ where
     /// let extractor = FakeBookExtractor::new(ExtractedBook {
     ///     title: "First Light".to_owned(),
     ///     author: "Jane Doe".to_owned(),
+    ///     tags: Vec::new(),
     ///     chapters: vec![ExtractedChapter { title: None, body: "Once.".to_owned(), marks: Vec::new() }],
     /// });
     /// let source = ExtractionSource::Epub("/uploads/a/book.epub".to_owned());

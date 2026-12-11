@@ -67,6 +67,7 @@ pub fn router(state: AppState) -> Router {
             "/books/{id}/chapters/{index}",
             put(routes::library::rename_chapter),
         )
+        .route("/books/{id}/tags", put(routes::library::put_tags))
         .route(
             "/books/{id}/library-link",
             get(routes::library::get_library_link).put(routes::library::put_library_link),

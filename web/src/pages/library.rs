@@ -6,10 +6,12 @@ use leptos_router::NavigateOptions;
 
 use std::collections::BTreeSet;
 
+use wasm_bindgen::JsValue;
+
 use crate::api::jobs::{await_job, create_job, CreateJob, ExtractionSource, JobStatus};
 use crate::api::library::{
-    add_book_to_series, create_series, list_books, list_series, BookStage, BookSummary, Membership,
-    Series,
+    add_book_to_series, create_series, list_books, list_series, set_book_tags, BookStage,
+    BookSummary, Membership, Series,
 };
 use crate::api::uploads::{upload_file, upload_folder};
 use crate::api::ApiError;
@@ -24,12 +26,18 @@ const NO_SERIES: &str = "__none__";
 /// The "Add to series" menu's value for "make a new series first".
 const NEW_SERIES: &str = "__new__";
 
+/// The tag filter's value for "books with no tags".
+const NO_TAG: &str = "__untagged__";
+/// The "Add tag" menu's value for "type a new tag first".
+const NEW_TAG: &str = "__new__";
+
 /// The books table's filters. Empty strings mean "all".
 #[derive(Clone, Default)]
 struct Filters {
     stage: String,
     series: String,
     source: String,
+    tag: String,
     query: String,
 }
 
@@ -55,10 +63,58 @@ fn matches(book: &BookSummary, all_series: &[Series], f: &Filters) -> bool {
             }
         }
     }
+    match f.tag.as_str() {
+        "" => {}
+        NO_TAG => {
+            if !book.tags.is_empty() {
+                return false;
+            }
+        }
+        tag => {
+            if !book.has_tag(tag) {
+                return false;
+            }
+        }
+    }
     let query = f.query.trim().to_lowercase();
     query.is_empty()
         || book.title.to_lowercase().contains(&query)
         || book.author.to_lowercase().contains(&query)
+}
+
+/// The books table's order, as the Sort menu's values. The empty string is
+/// the server's own order: by title.
+const SORT_AUTHOR: &str = "author";
+const SORT_MOST_WORDS: &str = "words-desc";
+const SORT_FEWEST_WORDS: &str = "words-asc";
+const SORT_NEWEST_AUDIO: &str = "generated-desc";
+const SORT_OLDEST_AUDIO: &str = "generated-asc";
+
+/// Reorders `books` (which arrive in title order) by `sort`. Every sort is
+/// stable, so ties stay in title order. A book with no recorded generation
+/// date comes after every book that has one, in either direction.
+fn sort_books(books: &mut [BookSummary], sort: &str) {
+    use std::cmp::Reverse;
+    match sort {
+        SORT_AUTHOR => books.sort_by_cached_key(|b| b.author.to_lowercase()),
+        SORT_MOST_WORDS => books.sort_by_key(|b| Reverse(b.words)),
+        SORT_FEWEST_WORDS => books.sort_by_key(|b| b.words),
+        SORT_NEWEST_AUDIO => books.sort_by_key(|b| Reverse(b.generated_ms())),
+        SORT_OLDEST_AUDIO => {
+            books.sort_by_key(|b| b.generated_ms().map_or((true, 0), |ms| (false, ms)));
+        }
+        _ => {}
+    }
+}
+
+/// "Generated 12/10/2026", in the browser's locale.
+fn generated_label(ms: u64) -> String {
+    // Precision loss is irrelevant at millisecond-epoch magnitudes.
+    #[allow(clippy::cast_precision_loss)]
+    let date: String = js_sys::Date::new(&JsValue::from_f64(ms as f64))
+        .to_locale_date_string("default", &JsValue::UNDEFINED)
+        .into();
+    format!("Generated {date}")
 }
 
 /// "84k words", rounded to what a glance needs.
@@ -285,22 +341,44 @@ pub fn Library() -> impl IntoView {
     let stage_filter = RwSignal::new(String::new());
     let series_filter = RwSignal::new(String::new());
     let source_filter = RwSignal::new(String::new());
+    let tag_filter = RwSignal::new(String::new());
     let query = RwSignal::new(String::new());
     let filters = move || Filters {
         stage: stage_filter.get(),
         series: series_filter.get(),
         source: source_filter.get(),
+        tag: tag_filter.get(),
         query: query.get(),
     };
+    let sort = RwSignal::new(String::new());
+    let sort_options = Signal::derive(|| {
+        [
+            ("", "By title"),
+            (SORT_AUTHOR, "By author"),
+            (SORT_MOST_WORDS, "Most words"),
+            (SORT_FEWEST_WORDS, "Fewest words"),
+            (SORT_NEWEST_AUDIO, "Recently generated"),
+            (SORT_OLDEST_AUDIO, "Earliest generated"),
+        ]
+        .into_iter()
+        .map(|(value, label)| MenuOption {
+            value: value.to_owned(),
+            label: label.to_owned(),
+            count: None,
+        })
+        .collect::<Vec<_>>()
+    });
     let visible = move || {
         let f = filters();
-        series.with(|ss| {
+        let mut shown = series.with(|ss| {
             books
                 .get()
                 .into_iter()
                 .filter(|b| matches(b, ss, &f))
                 .collect::<Vec<_>>()
-        })
+        });
+        sort_books(&mut shown, &sort.get());
+        shown
     };
     // An option's count applies the *other* filters, so it says how many
     // rows choosing it would show.
@@ -373,6 +451,45 @@ pub fn Library() -> impl IntoView {
         options
     });
 
+    // Every tag any book carries, alphabetical. Two spellings that differ
+    // only in case are one tag, shown as first met.
+    let all_tags = move || {
+        books.with(|bs| {
+            let mut tags: Vec<String> = Vec::new();
+            for tag in bs.iter().flat_map(|b| &b.tags) {
+                if !tags.iter().any(|t| t.to_lowercase() == tag.to_lowercase()) {
+                    tags.push(tag.clone());
+                }
+            }
+            tags.sort_by_cached_key(|t| t.to_lowercase());
+            tags
+        })
+    };
+    let tag_options = Signal::derive(move || {
+        let mut options = vec![MenuOption {
+            value: String::new(),
+            label: "All tags".to_owned(),
+            count: Some(count_with(&|f| f.tag.clear())),
+        }];
+        let untagged = count_with(&|f| f.tag = NO_TAG.to_owned());
+        if untagged > 0 {
+            options.push(MenuOption {
+                value: NO_TAG.to_owned(),
+                label: "Untagged".to_owned(),
+                count: Some(untagged),
+            });
+        }
+        options.extend(all_tags().into_iter().map(|tag| {
+            let key = tag.clone();
+            MenuOption {
+                count: Some(count_with(&|f| f.tag.clone_from(&key))),
+                label: tag.clone(),
+                value: tag,
+            }
+        }));
+        options
+    });
+
     // --- Selection, and adding the selection to a series. ---
     let selected = RwSignal::new(BTreeSet::<String>::new());
     let adding = RwSignal::new(false);
@@ -408,9 +525,96 @@ pub fn Library() -> impl IntoView {
             selected.update(|s| s.extend(ids));
         }
     };
+    let tagging = RwSignal::new(false);
+    let new_tag_open = RwSignal::new(false);
+    let selection_tag = RwSignal::new(String::new());
     let clear_selection = move |_| {
         selected.set(BTreeSet::new());
         new_series_open.set(false);
+        new_tag_open.set(false);
+    };
+    // Adds `tag` to every selected book that lacks it, one request per
+    // book, stopping at the first failure.
+    let apply_tag = move |tag: String| {
+        let targets: Vec<(String, Vec<String>)> = selected.with_untracked(|sel| {
+            books.with_untracked(|bs| {
+                bs.iter()
+                    .filter(|b| sel.contains(&b.id) && !b.has_tag(&tag))
+                    .map(|b| {
+                        let mut tags = b.tags.clone();
+                        tags.push(tag.clone());
+                        (b.id.clone(), tags)
+                    })
+                    .collect()
+            })
+        });
+        tagging.set(true);
+        notice.set(None);
+        spawn_local(async move {
+            let mut failure = None;
+            for (id, tags) in &targets {
+                if let Err(e) = set_book_tags(id, tags).await {
+                    failure = Some(e);
+                    break;
+                }
+            }
+            match failure {
+                None => {
+                    let n = targets.len();
+                    let books_word = if n == 1 { "book" } else { "books" };
+                    notice.set(Some(format!(
+                        "Tagged {n} {books_word} \u{201c}{tag}\u{201d}."
+                    )));
+                    selected.set(BTreeSet::new());
+                    new_tag_open.set(false);
+                    selection_tag.set(String::new());
+                }
+                Some(e) => error.set(Some(format!(
+                    "Failed to add the tag \u{201c}{tag}\u{201d}: {e}"
+                ))),
+            }
+            tagging.set(false);
+            reload_books();
+        });
+    };
+    let tag_actions = Signal::derive(move || {
+        let sel = selected.get();
+        let mut actions: Vec<MenuAction> = all_tags()
+            .into_iter()
+            .map(|tag| {
+                let missing = books.with(|bs| {
+                    bs.iter()
+                        .filter(|b| sel.contains(&b.id) && !b.has_tag(&tag))
+                        .count()
+                });
+                MenuAction {
+                    hint: (missing == 0).then(|| "already tagged".to_owned()),
+                    disabled: missing == 0,
+                    label: tag.clone(),
+                    value: tag,
+                }
+            })
+            .collect();
+        actions.push(MenuAction {
+            value: NEW_TAG.to_owned(),
+            label: "New tag\u{2026}".to_owned(),
+            hint: None,
+            disabled: false,
+        });
+        actions
+    });
+    let on_tag_pick = move |value: String| {
+        if value == NEW_TAG {
+            new_tag_open.set(true);
+        } else {
+            apply_tag(value);
+        }
+    };
+    let add_new_tag = move |_| {
+        let tag = selection_tag.get().trim().to_owned();
+        if !tag.is_empty() {
+            apply_tag(tag);
+        }
     };
     // The selected books not yet in `series`, in the library's own order —
     // that is the order they're appended to an ordered series.
@@ -728,6 +932,11 @@ pub fn Library() -> impl IntoView {
                             <Show when=move || { sources().len() > 1 }>
                                 <MenuSelect name="Source" options=source_options value=source_filter />
                             </Show>
+                            <Show when=move || !all_tags().is_empty()>
+                                <MenuSelect name="Tag" options=tag_options value=tag_filter />
+                            </Show>
+                            <MenuSelect name="Sort" options=sort_options value=sort />
+
                         </div>
                     </div>
                 </Show>
@@ -768,6 +977,34 @@ pub fn Library() -> impl IntoView {
                                     on:click=create_and_add
                                 >
                                     "Create and add"
+                                </button>
+                            </div>
+                        </Show>
+                        <MenuButton
+                            label=Signal::derive(move || {
+                                if tagging.get() { "Tagging\u{2026}".to_owned() } else { "Add tag".to_owned() }
+                            })
+                            glyph=Glyph::Plus
+                            actions=tag_actions
+                            on_select=on_tag_pick
+                            disabled=Signal::derive(move || tagging.get())
+                        />
+                        <Show when=move || new_tag_open.get()>
+                            <div class="inline-form">
+                                <input
+                                    type="text"
+                                    placeholder="New tag"
+                                    aria-label="New tag"
+                                    bind:value=selection_tag
+                                />
+                                <button
+                                    class="btn btn-sm"
+                                    disabled=move || {
+                                        tagging.get() || selection_tag.get().trim().is_empty()
+                                    }
+                                    on:click=add_new_tag
+                                >
+                                    "Add tag"
                                 </button>
                             </div>
                         </Show>
@@ -820,6 +1057,7 @@ pub fn Library() -> impl IntoView {
                                             });
                                             let versions = b.transcripts.len();
                                             let stage = b.stage();
+                                            let generated = b.generated_ms().map(generated_label);
                                             let row_selected = is_selected.clone();
                                             view! {
                                                 <tr class:is-selected=row_selected>
@@ -844,6 +1082,18 @@ pub fn Library() -> impl IntoView {
                                                             <span class="meta-sep"></span>
                                                             <span class="numeric">{words_label(b.words)}</span>
                                                         </div>
+                                                        {(!b.tags.is_empty())
+                                                            .then(|| {
+                                                                view! {
+                                                                    <div class="row-meta">
+                                                                        {b
+                                                                            .tags
+                                                                            .iter()
+                                                                            .map(|t| view! { <Tag label=t.clone() /> })
+                                                                            .collect_view()}
+                                                                    </div>
+                                                                }
+                                                            })}
                                                     </td>
                                                     <td>
                                                         {if in_series.is_empty() {
@@ -876,6 +1126,10 @@ pub fn Library() -> impl IntoView {
                                                                             {format!("{versions} versions")}
                                                                         </span>
                                                                     }
+                                                                })}
+                                                            {generated
+                                                                .map(|label| {
+                                                                    view! { <span class="hint numeric">{label}</span> }
                                                                 })}
                                                         </div>
                                                     </td>

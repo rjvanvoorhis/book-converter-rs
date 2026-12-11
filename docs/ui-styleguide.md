@@ -362,6 +362,8 @@ and it took more room than the rows it filtered.
 - The bulk action sits at the line's right end, `btn-danger btn-sm`.
 - A free-text filter is an `input[type="search"].filter-search` in the
   right-hand cluster.
+- A sort is a `MenuSelect` at the right end of the cluster, with no counts.
+  Its first option is the list's default order.
 - A filter with only one possible choice (e.g. Source when every book is an
   epub) is not rendered.
 
@@ -423,6 +425,10 @@ only changes which column label and which validation path apply going
 forward.
 
 ### Badges and tags
+
+A book's own tags (free-text labels the user adds) are drawn as `Tag`s
+wherever they are only shown. Where one can be removed it is a ghost button
+instead: a `Tag` is not a control.
 
 A **badge** is state, toned by meaning. A **tag** is a neutral qualifier
 (`ordered`, `epub`, `ipa`). If a tag needs a color it is state, so it is a
@@ -694,8 +700,8 @@ What the migration changed, page by page:
 
 | Page | Now uses |
 |---|---|
-| `library.rs` | `.page-header` with the primary action; `.stacked-form` (the inline `style=` is gone); `EmptyState` for both tabs; spinner-on-pending extraction button. Books tab: a selectable table (title, author, source `Tag`, chapter and word counts; series links; `BookStageBadge`), a filter line (stage toggles, title/author search, Series and Source `MenuSelect`s), and a `.selection-bar` whose `MenuButton` adds the selection to a series or a new one. "Waiting for audio" tab (`library_ebooks.rs`): the audiobook library's ebooks with no audiobook, as a table with a title/author search; a row not yet imported has an "Import" `.btn-sm` (spinner and "Importingâ€¦" while its request runs), and an imported one (a book whose `library_work` is that ebook's id) links to its book and shows that book's `BookStageBadge` in place of the action. `EmptyState` both for "nothing is waiting" and for a server with no audiobook library |
-| `book_detail.rs` | `.panel-title-row` + `.step-number` for the three pipeline steps; `Badge`/`AnalysisBadge`/`FinalizedBadge` on each transcript; `ProgressBar` for generation; a table of generated audiobooks (Audiobook, Chapters, Status, Library, actions) whose one next action per row — narrate new chapters, finalize, send to / replace in library — plus download and delete run from the book page; `Icon` chevron with `aria-expanded` on chapters; an "Update from a newer copy" control with a preview `Alert` before applying; a library-work link line under the Extract panel's heading (hint text, then a "Link to library ebook" / "Change" button opening a `.stacked-form` picker; absent when no library is configured); `NewChaptersBadge` and a "Narrate new chapters" action on a transcript the book has outgrown |
+| `library.rs` | `.page-header` with the primary action; `.stacked-form` (the inline `style=` is gone); `EmptyState` for both tabs; spinner-on-pending extraction button. Books tab: a selectable table (title, author, source `Tag`, chapter and word counts; series links; `BookStageBadge`), a filter line (stage toggles, title/author search, Series, Source, Tag and Sort `MenuSelect`s; a book's tags as `Tag`s on a second meta line; the sort orders by title, author, word count, or when the newest audiobook was generated, and a dated book says "Generated <date>" under its badge), and a `.selection-bar` whose `MenuButton` adds the selection to a series or a new one, and a second `MenuButton` that adds a tag (an existing one or a new one) to every selected book. "Waiting for audio" tab (`library_ebooks.rs`): the audiobook library's ebooks with no audiobook, as a table with a title/author search; a row not yet imported has an "Import" `.btn-sm` (spinner and "Importingâ€¦" while its request runs), and an imported one (a book whose `library_work` is that ebook's id) links to its book and shows that book's `BookStageBadge` in place of the action. `EmptyState` both for "nothing is waiting" and for a server with no audiobook library |
+| `book_detail.rs` | `.panel-title-row` + `.step-number` for the three pipeline steps; `Badge`/`AnalysisBadge`/`FinalizedBadge` on each transcript; `ProgressBar` for generation; a table of generated audiobooks (Audiobook, Chapters, Status, Library, actions) whose one next action per row — narrate new chapters, finalize, send to / replace in library — plus download and delete run from the book page; `Icon` chevron with `aria-expanded` on chapters; an "Update from a newer copy" control with a preview `Alert` before applying; a library-work link line under the Extract panel's heading (hint text, then a "Link to library ebook" / "Change" button opening a `.stacked-form` picker; absent when no library is configured); the book's tags under the page header, each a ghost button that removes it (the tag, then `Glyph::Close`; its accessible name says "Remove the tag ..."), with an "Add a tag" inline form; `NewChaptersBadge` and a "Narrate new chapters" action on a transcript the book has outgrown |
 | `jobs.rs` | `JobBadge` + a dedicated progress column; failure reason in a meta line beside the badge, not inside it; `.table-wrap`, `.col-actions`; `EmptyState` |
 | `audit.rs` | `Icon` play buttons; `AnalysisBadge`/`FinalizedBadge` in panel headers; `Badge` per finding; `ReviewBadge` + icon review controls; `.is-flagged` rows; `ProgressBar` for finalize; `LibraryBadge` and the "Send to library" / "Replace" action in the Finalized audio panel header (series picker in the body only when the book is in several series); download only, no whole-file playback; Finalize is withheld while the book has un-narrated chapters (a Warning `Alert` links to the book page), and reads "Finalize and update library" when the audio is in the library; segments already in the m4b are read-only one by one, so a transcript with new chapters shows the player, analysis and regenerate panel for those only |
 | `speakers.rs` | `.row` header per speaker; `Icon` buttons for rename/alias/merge; `EmptyState` |

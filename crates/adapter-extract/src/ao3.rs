@@ -2,8 +2,8 @@
 //! `.html` file per work, laid out as `#preface` (tags, title, byline,
 //! summary, notes), `#chapters` (per chapter: a `.meta.group` heading block,
 //! a `.userstuff` body, an optional `.meta` end-notes block), and
-//! `#afterword`. Only the title, the byline's authors, the work summary, and
-//! the chapter bodies are kept; see `docs/architecture.md`.
+//! `#afterword`. Only the title, the byline's authors, the fandoms, the work
+//! summary, and the chapter bodies are kept; see `docs/architecture.md`.
 
 use app::ports::extraction::{BookExtractorError, ExtractedBook, ExtractedChapter};
 use scraper::{ElementRef, Html, Selector};
@@ -38,6 +38,37 @@ fn collapsed(element: ElementRef) -> String {
 
 fn has_class(element: ElementRef, class: &str) -> bool {
     element.value().classes().any(|c| c == class)
+}
+
+/// The work's fandoms, from the preface's tag list: the entries of the
+/// `<dd>` after a `<dt>` reading "Fandom:" (or "Fandoms:"). Each link in it
+/// is one fandom; with no links, its whole text is one. Every other row of
+/// the list (rating, warnings, relationships, ...) is ignored.
+fn fandoms(doc: &Html) -> Result<Vec<String>, BookExtractorError> {
+    let link = selector("a")?;
+    let mut found = Vec::new();
+    for list in doc.select(&selector("#preface dl.tags")?) {
+        let mut in_fandoms = false;
+        for child in list.children().filter_map(ElementRef::wrap) {
+            match child.value().name() {
+                "dt" => {
+                    let label = collapsed(child).to_lowercase();
+                    in_fandoms = matches!(label.trim_end_matches(':'), "fandom" | "fandoms");
+                }
+                "dd" if in_fandoms => {
+                    let linked: Vec<String> = child.select(&link).map(collapsed).collect();
+                    if linked.is_empty() {
+                        found.push(collapsed(child));
+                    } else {
+                        found.extend(linked);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    found.retain(|fandom| !fandom.is_empty());
+    Ok(found)
 }
 
 /// Extracts `path` (a local AO3 `.html` download) into its title, author,
@@ -156,6 +187,7 @@ fn parse(html: &str) -> Result<ExtractedBook, BookExtractorError> {
         title,
         author,
         chapters,
+        tags: fandoms(&doc)?,
     })
 }
 

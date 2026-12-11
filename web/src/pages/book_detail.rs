@@ -13,7 +13,7 @@ use crate::api::jobs::{
     await_job, await_job_with, create_job, get_job, CreateJob, ExtractionSource, JobStatus,
     Narration, UncastPolicy, UpdateReport,
 };
-use crate::api::library::{get_book, get_library_link, set_library_link, Book};
+use crate::api::library::{get_book, get_library_link, set_book_tags, set_library_link, Book};
 use crate::api::library_ebooks::{list_library_ebooks, LibraryEbook};
 use crate::api::narration::{list_dicts, list_engines, list_voices, Dict, Engine, Voice};
 use crate::api::speakers::{get_attribution, Attribution};
@@ -152,7 +152,39 @@ pub fn BookDetail() -> impl IntoView {
     let link_busy = RwSignal::new(false);
     let link_error = RwSignal::new(None::<String>);
 
+    // The book's tags, kept apart from `book` so editing them doesn't
+    // re-render the whole page.
+    let tags = RwSignal::new(Vec::<String>::new());
+    let new_tag = RwSignal::new(String::new());
+    let tags_busy = RwSignal::new(false);
+
     let book_id = move || params.read().get("id").unwrap_or_default();
+
+    // Replaces the book's tags with `wanted` and shows what the server kept.
+    let save_tags = move |wanted: Vec<String>| {
+        let id = book_id();
+        tags_busy.set(true);
+        spawn_local(async move {
+            match set_book_tags(&id, &wanted).await {
+                Ok(saved) => {
+                    tags.set(saved);
+                    new_tag.set(String::new());
+                }
+                Err(e) => error.set(Some(format!("Failed to save tags: {e}"))),
+            }
+            tags_busy.set(false);
+        });
+    };
+    let add_tag = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let tag = new_tag.get().trim().to_owned();
+        if tag.is_empty() {
+            return;
+        }
+        let mut wanted = tags.get();
+        wanted.push(tag);
+        save_tags(wanted);
+    };
 
     let reload_link = move || {
         let id = book_id();
@@ -176,7 +208,10 @@ pub fn BookDetail() -> impl IntoView {
             let id = id.clone();
             async move {
                 match get_book(&id).await {
-                    Ok(b) => book.set(Some(b)),
+                    Ok(b) => {
+                        tags.set(b.tags.clone());
+                        book.set(Some(b));
+                    }
                     Err(e) => error.set(Some(e.to_string())),
                 }
             }
@@ -587,6 +622,56 @@ pub fn BookDetail() -> impl IntoView {
                     <h1>{b.title.clone()}</h1>
                     <p>{format!("by {}", b.author)}</p>
                 </div>
+            </div>
+
+            <div class="cluster">
+                <span class="hint">
+                    {move || if tags.with(Vec::is_empty) { "No tags" } else { "Tags" }}
+                </span>
+                {move || {
+                    tags.get()
+                        .into_iter()
+                        .map(|tag| {
+                            let label = format!("Remove the tag {tag}");
+                            let removed = tag.clone();
+                            let remove = move |_| {
+                                save_tags(
+                                    tags.get_untracked()
+                                        .into_iter()
+                                        .filter(|t| *t != removed)
+                                        .collect(),
+                                );
+                            };
+                            view! {
+                                <button
+                                    class="btn btn-ghost btn-sm"
+                                    aria-label=label.clone()
+                                    title=label
+                                    disabled=move || tags_busy.get()
+                                    on:click=remove
+                                >
+                                    {tag}
+                                    <Icon glyph=Glyph::Close size=IconSize::Sm />
+                                </button>
+                            }
+                        })
+                        .collect_view()
+                }}
+                <form class="inline-form" on:submit=add_tag>
+                    <input
+                        type="text"
+                        placeholder="Add a tag"
+                        aria-label="Add a tag"
+                        bind:value=new_tag
+                    />
+                    <button
+                        class="btn btn-sm"
+                        type="submit"
+                        disabled=move || tags_busy.get() || new_tag.get().trim().is_empty()
+                    >
+                        "Add tag"
+                    </button>
+                </form>
             </div>
 
             <section class="panel">

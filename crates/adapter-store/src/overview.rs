@@ -19,13 +19,13 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
-    book::parse_source,
+    book::{parse_source, parse_tags},
     store::{SqliteStore, StoreError},
     transcript::{SummaryColumns, summary_from_columns},
 };
 
 /// A `books` row's summary columns, in the listing's order.
-type BookColumns = (String, String, String, String, i64, i64);
+type BookColumns = (String, String, String, String, i64, i64, Option<String>);
 
 /// The one field of a `finalized_audio` row the listing needs.
 #[derive(Deserialize)]
@@ -82,23 +82,24 @@ fn transcripts_for(
     books: &[String],
 ) -> Result<HashMap<BookId, Vec<TranscriptOverview>>, StoreError> {
     let sql = format!(
-        "SELECT t.id, t.book, t.revision, t.finalized, f.data \
+        "SELECT t.id, t.book, t.revision, t.finalized, f.data, t.created_at \
          FROM transcripts t LEFT JOIN finalized_audio f ON f.id = t.id \
          WHERE t.book IN ({})",
         placeholders(books.len())
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<(SummaryColumns, Option<String>)> = stmt
+    let rows: Vec<(SummaryColumns, Option<String>, Option<i64>)> = stmt
         .query_map(params_from_iter(books), |row| {
             Ok((
                 (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?),
                 row.get(4)?,
+                row.get(5)?,
             ))
         })?
         .collect::<Result<_, _>>()?;
 
     let mut by_book: HashMap<BookId, Vec<TranscriptOverview>> = HashMap::new();
-    for (columns, audio) in rows {
+    for (columns, audio, created) in rows {
         let summary = summary_from_columns(columns)?;
         let m4b_revision = audio
             .map(|json| serde_json::from_str::<AudioRevision>(&json))
@@ -110,6 +111,7 @@ fn transcripts_for(
             .push(TranscriptOverview {
                 summary,
                 m4b_revision,
+                created_ms: created.and_then(|ms| u64::try_from(ms).ok()),
             });
     }
     Ok(by_book)
@@ -123,7 +125,7 @@ fn page_of_overviews(
     let total = u64::try_from(total).unwrap_or_default();
 
     let mut stmt = conn.prepare(
-        "SELECT id, title, author, source, chapters, words FROM books \
+        "SELECT id, title, author, source, chapters, words, tags FROM books \
          ORDER BY title COLLATE NOCASE, id LIMIT ?1 OFFSET ?2",
     )?;
     let books: Vec<BookColumns> = stmt
@@ -140,6 +142,7 @@ fn page_of_overviews(
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
+                    row.get(6)?,
                 ))
             },
         )?
@@ -180,7 +183,7 @@ fn page_of_overviews(
 
     let items = books
         .into_iter()
-        .map(|(id, title, author, source, chapters, words)| {
+        .map(|(id, title, author, source, chapters, words, tags)| {
             let book = BookId::from_uuid(uuid(&id)?);
             Ok(BookOverview {
                 id: book,
@@ -188,6 +191,7 @@ fn page_of_overviews(
                 author,
                 source: parse_source(&source)
                     .ok_or_else(|| invalid(format!("unknown book source {source:?}")))?,
+                tags: parse_tags(tags.as_deref())?,
                 chapters: u64::try_from(chapters).unwrap_or_default(),
                 words: u64::try_from(words).unwrap_or_default(),
                 speakers_detected: with_speakers.contains(&id),

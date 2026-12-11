@@ -54,5 +54,6 @@ pub async fn extract(folder: &str) -> Result<ExtractedBook, BookExtractorError> 
         title,
         author: String::new(),
         chapters,
+        tags: Vec::new(),
     })
 }

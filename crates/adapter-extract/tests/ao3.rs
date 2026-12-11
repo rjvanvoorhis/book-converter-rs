@@ -9,7 +9,13 @@ const WORK: &str = r##"<html><body>
   <h2 class="toc-heading">Preface</h2>
   <p class="message"><b>The Work</b><br />Posted originally on the <a href="x">Archive of Our Own</a></p>
   <div class="meta">
-    <dl class="tags"><dt>Tags:</dt><dd>TAGWORD</dd></dl>
+    <dl class="tags">
+      <dt>Rating:</dt><dd><a href="r">RATINGWORD</a></dd>
+      <dt>Fandom:</dt>
+      <dd><a href="f1">First Fandom - Some Author</a>, <a href="f2">Second
+        Fandom (TV)</a></dd>
+      <dt>Additional Tags:</dt><dd><a href="t">TAGWORD</a></dd>
+    </dl>
     <h1>The Work</h1>
     <div class="byline">by <a rel="author" href="w">Writer</a></div>
     <p>Summary</p>
@@ -65,6 +71,11 @@ async fn extracts_title_author_summary_and_chapters() {
     let book = extract(WORK).await.unwrap();
     assert_eq!(book.title, "The Work");
     assert_eq!(book.author, "Writer");
+    // Only the fandoms are kept from the tag list.
+    assert_eq!(
+        book.tags,
+        ["First Fandom - Some Author", "Second Fandom (TV)"]
+    );
 
     let titles: Vec<_> = book.chapters.iter().map(|c| c.title.as_deref()).collect();
     assert_eq!(
@@ -108,6 +119,7 @@ async fn single_chapter_work_without_headings() {
     assert_eq!(book.chapters.len(), 1);
     assert_eq!(book.chapters[0].title, None);
     assert_eq!(book.chapters[0].body, "Only chapter.");
+    assert!(book.tags.is_empty());
 }
 
 #[tokio::test]

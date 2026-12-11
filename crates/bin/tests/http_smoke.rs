@@ -649,6 +649,29 @@ async fn extract_generate_and_finalize_an_epub_over_http() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
+    // Tags: set over HTTP, normalized, and shown on the book and the listing.
+    let (status, tagged) = send(
+        &router,
+        "PUT",
+        &format!("/books/{book_id}/tags"),
+        Some(json!({ "tags": [" travel ", "Star Trek", "Travel"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tagged["tags"], json!(["Star Trek", "travel"]));
+    let (_, fetched) = send(&router, "GET", &format!("/books/{book_id}"), None).await;
+    assert_eq!(fetched["tags"], json!(["Star Trek", "travel"]));
+    let (_, listed) = send(&router, "GET", "/books", None).await;
+    assert_eq!(listed["data"][0]["tags"], json!(["Star Trek", "travel"]));
+    let (status, _) = send(
+        &router,
+        "PUT",
+        "/books/00000000-0000-0000-0000-000000000404/tags",
+        Some(json!({ "tags": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     // Step 4: finalize, over HTTP.
     let (status, created) = send(
         &router,
@@ -1178,6 +1201,7 @@ async fn lists_and_imports_a_library_ebook_over_http() {
     let extractor = FakeBookExtractor::new(ExtractedBook {
         title: "First Light".to_owned(),
         author: "Jane Doe".to_owned(),
+        tags: Vec::new(),
         chapters: vec![ExtractedChapter {
             title: None,
             body: "Once upon a time.".to_owned(),

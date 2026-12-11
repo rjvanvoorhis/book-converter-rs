@@ -102,7 +102,8 @@ async fn an_empty_library_is_an_empty_page() {
 async fn an_overview_carries_stored_counts_and_every_pipeline_fact() {
     let store = SqliteStore::open_in_memory().unwrap();
     let plain = book(1, "Plain", &["One two three."]);
-    let busy = book(2, "Busy", &["Once upon a time.", "The  end.\nReally."]);
+    let mut busy = book(2, "Busy", &["Once upon a time.", "The  end.\nReally."]);
+    busy.set_tags(["travel", "Star Trek"]);
     BookRepository::save(&store, &plain).await.unwrap();
     BookRepository::save(&store, &busy).await.unwrap();
 
@@ -150,6 +151,11 @@ async fn an_overview_carries_stored_counts_and_every_pipeline_fact() {
     assert_eq!(busy_row.title, "Busy");
     assert_eq!(busy_row.author, "Jane Doe");
     assert_eq!(busy_row.source, BookSource::Ao3);
+    assert_eq!(busy_row.tags, ["Star Trek", "travel"]);
+    assert_eq!(
+        BookRepository::get(&store, busy.id()).await.unwrap(),
+        Some(busy.clone())
+    );
     assert_eq!(busy_row.chapters, 2);
     assert_eq!(busy_row.words, 7);
     assert!(busy_row.speakers_detected);
@@ -165,10 +171,12 @@ async fn an_overview_carries_stored_counts_and_every_pipeline_fact() {
     assert_eq!(transcripts[0].m4b_revision, Some(0));
     assert_eq!(transcripts[1].summary.id, fresh.id());
     assert_eq!(transcripts[1].m4b_revision, None);
+    assert!(transcripts.iter().all(|t| t.created_ms.is_some()));
 
     let plain_row = &listed[1];
     assert_eq!(plain_row.id, plain.id());
     assert_eq!((plain_row.chapters, plain_row.words), (1, 3));
+    assert!(plain_row.tags.is_empty());
     assert!(!plain_row.speakers_detected);
     assert!(plain_row.transcripts.is_empty());
     assert_eq!(plain_row.library_claim, None);
@@ -189,6 +197,30 @@ async fn saving_a_book_again_updates_its_stored_summary() {
     assert_eq!(listed.total, 1);
     assert_eq!(listed.items[0].title, "Final");
     assert_eq!((listed.items[0].chapters, listed.items[0].words), (2, 3));
+}
+
+/// The recorded generation time of the first listed book's first transcript.
+async fn first_transcript_created(db: &SqliteStore) -> Option<u64> {
+    BookOverviews::list(db, page(1, 50)).await.unwrap().items[0].transcripts[0].created_ms
+}
+
+#[tokio::test]
+async fn a_transcript_keeps_the_time_of_its_first_save() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let tale = book(1, "Tale", &["Once."]);
+    BookRepository::save(&store, &tale).await.unwrap();
+    let mut narrated = transcript(10, tale.id());
+    TranscriptRepository::save(&store, &narrated).await.unwrap();
+
+    let first = first_transcript_created(&store).await;
+    assert!(first.is_some());
+
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    narrated
+        .replace_render(SegmentId::new(0), rendered(99), None)
+        .unwrap();
+    TranscriptRepository::save(&store, &narrated).await.unwrap();
+    assert_eq!(first_transcript_created(&store).await, first);
 }
 
 /// A database file as this crate wrote it before the summary columns:
@@ -245,6 +277,7 @@ async fn a_database_from_before_the_summary_columns_is_filled_on_open() {
         let row = &listed.items[0];
         assert_eq!(row.title, "Old Book");
         assert_eq!(row.source, BookSource::Ao3);
+        assert!(row.tags.is_empty());
         assert_eq!((row.chapters, row.words), (2, 6));
         assert_eq!(row.transcripts.len(), 1);
         assert_eq!(row.transcripts[0].summary.revision, 1);

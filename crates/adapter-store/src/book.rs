@@ -1,8 +1,8 @@
 //! `BookRepository` backed by `SQLite`.
 //!
 //! Beside each book's JSON the table keeps the facts a listing shows
-//! ([`SUMMARY_COLUMNS`]): title, author, source, chapter count and word
-//! count. They are written on every save and never computed at read time,
+//! ([`SUMMARY_COLUMNS`]): title, author, source, chapter count, word count
+//! and tags. They are written on every save and never computed at read time,
 //! so listing books costs the same whatever the books hold.
 
 use app::ports::persistence::{BookRepository, BookRepositoryError};
@@ -25,6 +25,9 @@ pub(crate) const SUMMARY_COLUMNS: &[(&str, &str)] = &[
     ("source", "TEXT"),
     ("chapters", "INTEGER"),
     ("words", "INTEGER"),
+    // A JSON array of strings. Null in a row saved before tags existed,
+    // which reads as no tags; [`backfill`] has nothing to fill it with.
+    ("tags", "TEXT"),
 ];
 
 /// How a source is spelled in the `source` column.
@@ -57,11 +60,12 @@ fn count(n: usize) -> i64 {
 /// Upserts `book`'s JSON together with its summary columns.
 fn write(conn: &Connection, book: &Book, json: &str) -> Result<(), rusqlite::Error> {
     conn.execute(
-        "INSERT INTO books (id, data, title, author, source, chapters, words) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+        "INSERT INTO books (id, data, title, author, source, chapters, words, tags) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
          ON CONFLICT(id) DO UPDATE SET \
              data = excluded.data, title = excluded.title, author = excluded.author, \
-             source = excluded.source, chapters = excluded.chapters, words = excluded.words",
+             source = excluded.source, chapters = excluded.chapters, words = excluded.words, \
+             tags = excluded.tags",
         params![
             book.id().to_string(),
             json,
@@ -70,9 +74,20 @@ fn write(conn: &Connection, book: &Book, json: &str) -> Result<(), rusqlite::Err
             source_name(book.source()),
             count(book.chapters().len()),
             count(book.word_count()),
+            tags_column(book.tags()),
         ],
     )?;
     Ok(())
+}
+
+/// How tags are spelled in the `tags` column: a JSON array.
+fn tags_column(tags: &[String]) -> String {
+    serde_json::Value::from(tags).to_string()
+}
+
+/// Reads the `tags` column back; null (a row from before tags) is no tags.
+pub(crate) fn parse_tags(column: Option<&str>) -> Result<Vec<String>, serde_json::Error> {
+    column.map_or_else(|| Ok(Vec::new()), serde_json::from_str)
 }
 
 /// Fills the summary columns of every book saved before they existed. Reads
@@ -153,6 +168,9 @@ struct BookRow {
     author: String,
     source: BookSourceRow,
     chapters: Vec<ChapterRow>,
+    /// Absent from rows saved before books had tags.
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 impl From<&Book> for BookRow {
@@ -163,6 +181,7 @@ impl From<&Book> for BookRow {
             author: book.author().to_owned(),
             source: book.source().into(),
             chapters: book.chapters().iter().map(ChapterRow::from).collect(),
+            tags: book.tags().to_vec(),
         }
     }
 }
@@ -177,7 +196,10 @@ fn rebuild(row: BookRow) -> Result<Book, BookRepositoryError> {
             Chapter::with_marks(c.title.as_deref(), c.body, marks).map_err(err)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Book::new(id, &row.title, &row.author, row.source.into(), chapters).map_err(err)
+    let mut book =
+        Book::new(id, &row.title, &row.author, row.source.into(), chapters).map_err(err)?;
+    book.set_tags(row.tags);
+    Ok(book)
 }
 
 impl BookRepository for SqliteStore {

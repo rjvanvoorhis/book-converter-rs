@@ -19,6 +19,8 @@ pub struct Book {
     pub title: String,
     pub author: String,
     pub source: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub chapters: Vec<Chapter>,
     #[serde(rename = "_links")]
     pub links: Vec<Link>,
@@ -34,6 +36,10 @@ pub struct BookTranscript {
     /// The revision the m4b was written at; current when it equals
     /// `revision`.
     pub m4b_revision: Option<u64>,
+    /// When it was generated, in milliseconds since the Unix epoch. `None`
+    /// for one generated before the server recorded this.
+    #[serde(default)]
+    pub created_ms: Option<u64>,
 }
 
 impl BookTranscript {
@@ -52,6 +58,9 @@ pub struct BookSummary {
     pub title: String,
     pub author: String,
     pub source: String,
+    /// The book's tags, alphabetical. Empty from a backend older than tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub chapters: usize,
     pub words: usize,
     pub speakers_detected: bool,
@@ -127,6 +136,20 @@ impl BookStage {
 }
 
 impl BookSummary {
+    /// Whether the book carries `tag`, ignoring case.
+    #[must_use]
+    pub fn has_tag(&self, tag: &str) -> bool {
+        let wanted = tag.to_lowercase();
+        self.tags.iter().any(|t| t.to_lowercase() == wanted)
+    }
+
+    /// When the book's newest audiobook was generated, if any of its
+    /// transcripts has a recorded time.
+    #[must_use]
+    pub fn generated_ms(&self) -> Option<u64> {
+        self.transcripts.iter().filter_map(|t| t.created_ms).max()
+    }
+
     /// The furthest stage this book has reached.
     #[must_use]
     pub fn stage(&self) -> BookStage {
@@ -176,6 +199,24 @@ pub async fn list_books() -> Result<Vec<BookSummary>, ApiError> {
 
 pub async fn get_book(id: &str) -> Result<Book, ApiError> {
     get(&format!("/books/{id}")).await
+}
+
+#[derive(Serialize, Deserialize)]
+struct Tags {
+    tags: Vec<String>,
+}
+
+/// Replaces `book`'s tags with `tags`; returns the tags it now has, as the
+/// server normalized them (trimmed, de-duplicated ignoring case, sorted).
+pub async fn set_book_tags(book: &str, tags: &[String]) -> Result<Vec<String>, ApiError> {
+    put::<_, Tags>(
+        &format!("/books/{book}/tags"),
+        &Tags {
+            tags: tags.to_vec(),
+        },
+    )
+    .await
+    .map(|t| t.tags)
 }
 
 /// A chapter's position and title, without its body.

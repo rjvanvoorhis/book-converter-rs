@@ -369,6 +369,7 @@ where
     /// let extractor = FakeBookExtractor::new(ExtractedBook {
     ///     title: "Title".to_owned(),
     ///     author: "Author".to_owned(),
+    ///     tags: Vec::new(),
     ///     chapters: vec![
     ///         chapter("Summary", "A summary."),
     ///         chapter("Chapter 1", "New body."),
@@ -621,6 +622,7 @@ mod tests {
         ExtractedBook {
             title: "Title".to_owned(),
             author: "Author".to_owned(),
+            tags: Vec::new(),
             chapters: chapters
                 .iter()
                 .map(|(title, body)| ExtractedChapter {

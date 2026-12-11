@@ -154,6 +154,7 @@ impl<O: BookOverviews, P: LibraryPublisher> ListBookOverviews<O, P> {
     ///     title: title.to_owned(),
     ///     author: String::new(),
     ///     source: BookSource::Epub,
+    ///     tags: Vec::new(),
     ///     chapters: 1,
     ///     words: 4,
     ///     speakers_detected: false,
@@ -384,6 +385,78 @@ impl<R: BookRepository> RenameChapter<R> {
         record.rename_chapter(chapter, title)?;
         self.repo.save(&record).await?;
         Ok(())
+    }
+}
+
+/// Replaces an existing [`Book`]'s tags.
+pub struct SetBookTags<R> {
+    repo: R,
+}
+
+/// Errors returned by [`SetBookTags::run`].
+#[derive(Debug, thiserror::Error)]
+pub enum SetBookTagsError {
+    /// No book has the given id.
+    #[error("no such book: {0}")]
+    NotFound(BookId),
+    /// The repository failed to read or save the book.
+    #[error(transparent)]
+    Repository(#[from] BookRepositoryError),
+}
+
+impl<R: BookRepository> SetBookTags<R> {
+    /// Creates the use case over `repo`.
+    pub const fn new(repo: R) -> Self {
+        Self { repo }
+    }
+
+    /// Replaces the tags of the book with `book` by `tags`, normalized as
+    /// [`Book::set_tags`] describes, and returns the tags it now has.
+    ///
+    /// # Errors
+    /// See [`SetBookTagsError`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::book::{Book, BookSource, Chapter};
+    /// use domain::ids::BookId;
+    /// use uuid::Uuid;
+    /// use app::ports::persistence::BookRepository;
+    /// use app::testing::InMemoryBookRepository;
+    /// use app::use_cases::library::{SetBookTags, SetBookTagsError};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let repo = InMemoryBookRepository::default();
+    /// let id = BookId::from_uuid(Uuid::nil());
+    /// let chapter = Chapter::new(None, "Once upon a time.".to_owned())?;
+    /// repo.seed(Book::new(id, "A Tale", "", BookSource::Epub, vec![chapter])?);
+    ///
+    /// let tags = vec![" travel ".to_owned(), "Star Trek".to_owned(), "Travel".to_owned()];
+    /// let saved = SetBookTags::new(&repo).run(id, &tags).await?;
+    /// assert_eq!(saved, ["Star Trek", "travel"]);
+    /// assert_eq!(repo.get(id).await?.unwrap().tags(), ["Star Trek", "travel"]);
+    ///
+    /// let missing = BookId::from_uuid(Uuid::from_u128(9));
+    /// let err = SetBookTags::new(&repo).run(missing, &tags).await;
+    /// assert!(matches!(err, Err(SetBookTagsError::NotFound(_))));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn run(
+        &self,
+        book: BookId,
+        tags: &[String],
+    ) -> Result<Vec<String>, SetBookTagsError> {
+        let mut record = self
+            .repo
+            .get(book)
+            .await?
+            .ok_or(SetBookTagsError::NotFound(book))?;
+        record.set_tags(tags);
+        self.repo.save(&record).await?;
+        Ok(record.tags().to_vec())
     }
 }
 
@@ -776,6 +849,7 @@ mod tests {
             title: format!("Book {n}"),
             author: String::new(),
             source: BookSource::Epub,
+            tags: Vec::new(),
             chapters: 1,
             words: 1,
             speakers_detected: false,

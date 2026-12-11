@@ -79,5 +79,6 @@ pub fn extract(path: &str) -> Result<ExtractedBook, BookExtractorError> {
         title,
         author,
         chapters,
+        tags: Vec::new(),
     })
 }

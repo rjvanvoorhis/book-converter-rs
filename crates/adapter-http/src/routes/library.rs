@@ -29,7 +29,7 @@ use app::use_cases::{
         AddToSeries, AddToSeriesError, CreateSeries, CreateSeriesError, DeleteSeries, GetBook,
         GetLibraryLink, GetSeries, LinkLibraryWork, LinkLibraryWorkError, ListBookOverviews,
         ListSeries, ListedBook, RenameChapter, RenameChapterError, RenameSeries, RenameSeriesError,
-        Reorder, ReorderError,
+        Reorder, ReorderError, SetBookTags, SetBookTagsError,
     },
 };
 
@@ -68,6 +68,7 @@ pub struct BookDto {
     pub title: String,
     pub author: String,
     pub source: &'static str,
+    pub tags: Vec<String>,
     pub chapters: Vec<ChapterDto>,
     #[serde(rename = "_links")]
     pub links: Links,
@@ -80,6 +81,7 @@ fn book_dto(book: &Book) -> BookDto {
         title: book.title().to_owned(),
         author: book.author().to_owned(),
         source: book_source_str(book.source()),
+        tags: book.tags().to_vec(),
         chapters: book.chapters().iter().map(chapter_dto).collect(),
         links: Links(vec![
             Link::get("self", href.clone()),
@@ -98,6 +100,9 @@ pub struct BookTranscriptDto {
     /// The revision the m4b was written at, if there is one; current when
     /// it equals `revision`.
     pub m4b_revision: Option<u64>,
+    /// When it was generated, in milliseconds since the Unix epoch; `null`
+    /// for one generated before this was recorded.
+    pub created_ms: Option<u64>,
 }
 
 /// A `GET /books` item: the book's identity and size, and what the pipeline
@@ -110,6 +115,8 @@ pub struct BookSummaryDto {
     pub title: String,
     pub author: String,
     pub source: &'static str,
+    /// The book's tags, alphabetical ignoring case.
+    pub tags: Vec<String>,
     pub chapters: u64,
     pub words: u64,
     pub speakers_detected: bool,
@@ -149,6 +156,7 @@ fn book_summary_dto(listed: &ListedBook) -> BookSummaryDto {
         title: overview.title.clone(),
         author: overview.author.clone(),
         source: book_source_str(overview.source),
+        tags: overview.tags.clone(),
         chapters: overview.chapters,
         words: overview.words,
         speakers_detected: overview.speakers_detected,
@@ -160,6 +168,7 @@ fn book_summary_dto(listed: &ListedBook) -> BookSummaryDto {
                 revision: t.summary.revision,
                 finalized: t.summary.finalized,
                 m4b_revision: t.m4b_revision,
+                created_ms: t.created_ms,
             })
             .collect(),
         in_library,
@@ -318,6 +327,36 @@ pub async fn rename_chapter(
         .nth(index as usize)
         .map(Json)
         .ok_or_else(|| ApiError::not_found(format!("no such chapter: {index}")))
+}
+
+/// A book's tags, as `PUT /books/{id}/tags` takes and returns them.
+#[derive(Serialize, Deserialize)]
+pub struct TagsDto {
+    pub tags: Vec<String>,
+}
+
+impl From<SetBookTagsError> for ApiError {
+    fn from(e: SetBookTagsError) -> Self {
+        match e {
+            SetBookTagsError::NotFound(_) => Self::not_found(e.to_string()),
+            SetBookTagsError::Repository(_) => Self::internal(e.to_string()),
+        }
+    }
+}
+
+/// `PUT /books/{id}/tags` — replaces the book's tags with the given list
+/// and answers with the tags it now has (trimmed, de-duplicated ignoring
+/// case, sorted).
+pub async fn put_tags(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<TagsDto>,
+) -> Result<Json<TagsDto>, ApiError> {
+    let id = parse::uuid_id(&id, BookId::from_uuid)?;
+    let tags = SetBookTags::new(state.store.clone())
+        .run(id, &body.tags)
+        .await?;
+    Ok(Json(TagsDto { tags }))
 }
 
 /// The library work a book is linked to.

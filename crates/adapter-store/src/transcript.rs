@@ -1,9 +1,12 @@
 //! `TranscriptRepository` backed by `SQLite`.
 //!
 //! Beside each transcript's JSON the table keeps its book, revision and
-//! finalized flag ([`SUMMARY_COLUMNS`]), written on every save. Finding a
+//! finalized flag ([`SUMMARY_COLUMNS`]), written on every save, and the time
+//! it was first saved, written once. Finding a
 //! book's transcripts and listing summaries read those columns; neither
 //! parses a segment of a transcript it isn't returning.
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use app::ports::persistence::{TranscriptRepository, TranscriptRepositoryError, TranscriptSummary};
 use domain::casting::UncastPolicy;
@@ -30,7 +33,18 @@ pub(crate) const SUMMARY_COLUMNS: &[(&str, &str)] = &[
     ("book", "TEXT"),
     ("revision", "INTEGER"),
     ("finalized", "INTEGER"),
+    // When the row was first saved. Unlike the others it is written once,
+    // never updated, and stays null in a row saved before it existed.
+    ("created_at", "INTEGER"),
 ];
+
+/// Milliseconds since the Unix epoch, or `None` if the system clock can't
+/// say (a transcript then has no recorded time, which is not worth failing
+/// its save over).
+fn now_ms() -> Option<i64> {
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(since_epoch.as_millis()).ok()
+}
 
 /// `SQLite` integers are signed 64-bit; a revision never gets near that.
 fn revision_column(revision: u64) -> i64 {
@@ -357,14 +371,17 @@ impl TranscriptRepository for SqliteStore {
         let book = transcript.book().to_string();
         let revision = revision_column(transcript.revision());
         let finalized = transcript.is_finalized();
+        let now = now_ms();
         self.with_conn(move |conn| {
+            // `created_at` is set by the first save only: a later save
+            // (an edit, a finalize) leaves it alone.
             conn.execute(
-                "INSERT INTO transcripts (id, data, book, revision, finalized) \
-                 VALUES (?1, ?2, ?3, ?4, ?5) \
+                "INSERT INTO transcripts (id, data, book, revision, finalized, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
                  ON CONFLICT(id) DO UPDATE SET \
                      data = excluded.data, book = excluded.book, \
                      revision = excluded.revision, finalized = excluded.finalized",
-                params![id, json, book, revision, finalized],
+                params![id, json, book, revision, finalized, now],
             )?;
             Ok(())
         })
