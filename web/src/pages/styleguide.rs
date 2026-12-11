@@ -24,7 +24,7 @@ use crate::api::library::BookStage;
 use crate::components::{
     Alert, Badge, BookStageBadge, DictEntries, DictEntriesEditor, EmptyState, ErrorBanner,
     FilterToggle, Glyph, Icon, IconSize, LibraryBadge, MenuAction, MenuButton, MenuOption,
-    MenuSelect, ProgressBar, Tag, Tone,
+    MenuSelect, NewChaptersBadge, ProgressBar, Tag, Tone,
 };
 
 /// Sets `data-theme` on `<html>` so both palettes can be checked without
@@ -574,12 +574,19 @@ fn Badges() -> impl IntoView {
                 <Badge tone=Tone::Warning label="3 flagged" />
             </div>
 
+            <h3 class="sg-group">"Transcript"</h3>
+            <div class="cluster">
+                <NewChaptersBadge count=3 />
+            </div>
+
             <h3 class="sg-group">"Library"</h3>
             <div class="cluster">
                 <LibraryBadge library=LibraryState::InLibrary />
                 <LibraryBadge library=LibraryState::OtherTranscript {
                     transcript: "00000000-0000-0000-0000-000000000000".to_string(),
                 } />
+                <LibraryBadge library=LibraryState::Missing />
+                <LibraryBadge library=LibraryState::Unknown />
             </div>
 
             <h3 class="sg-group">"Book stage"</h3>
@@ -755,6 +762,13 @@ fn StatusVocabulary() -> impl IntoView {
         ("Finalized", "revision moved", "Warning", "Warning", "Stale"),
         ("Finalized", "absent", "Neutral", "—", "Not finalized"),
         (
+            "Transcript",
+            "book has chapters it doesn't cover",
+            "Warning",
+            "Plus",
+            "N new chapters",
+        ),
+        (
             "Library",
             "this transcript in library",
             "Success",
@@ -775,6 +789,20 @@ fn StatusVocabulary() -> impl IntoView {
             "—",
             "no badge (Send to library action)",
         ),
+        (
+            "Library",
+            "recorded here, but the library has no such audio",
+            "Warning",
+            "Warning",
+            "Missing from library + Send to library action",
+        ),
+        (
+            "Library",
+            "recorded here, and the library can't be asked",
+            "Neutral",
+            "Info",
+            "Library unknown",
+        ),
         ("Book", "extracted only", "Neutral", "—", "Not generated"),
         (
             "Book",
@@ -792,6 +820,20 @@ fn StatusVocabulary() -> impl IntoView {
         ),
         ("Book", "only stale m4bs", "Warning", "Warning", "Stale m4b"),
         ("Book", "a current m4b", "Success", "Check", "Finalized"),
+        (
+            "Book",
+            "recorded here, but the library has no such audio",
+            "Warning",
+            "Warning",
+            "Missing from library",
+        ),
+        (
+            "Book",
+            "recorded here, and the library can't be asked",
+            "Neutral",
+            "Info",
+            "Library unknown",
+        ),
         ("Book", "audio in library", "Success", "Check", "In library"),
         (
             "Segment",

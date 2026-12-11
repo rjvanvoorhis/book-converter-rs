@@ -27,8 +27,8 @@ use crate::ports::{
         LibraryCatalog, LibraryCatalogError, LibraryEbook, LibraryPublisher, LibraryPublisherError,
     },
     media::{
-        AudioProcessor, AudioProcessorError, ClipStore, ClipStoreError, M4bWriter, M4bWriterError,
-        MuxClip, MuxControl, MuxProgress, VoiceSampleStore, VoiceSampleStoreError,
+        AudioProcessor, AudioProcessorError, ClipStore, ClipStoreError, M4bBase, M4bWriter,
+        M4bWriterError, MuxClip, MuxControl, MuxProgress, VoiceSampleStore, VoiceSampleStoreError,
     },
     persistence::{
         AnalysisRepository, AnalysisRepositoryError, AttributionRepository,
@@ -730,10 +730,35 @@ pub struct InMemoryJobQueue {
     generate_sample: Mutex<BTreeMap<JobId, (EngineId, VoiceId)>>,
     regenerate_segments: Mutex<BTreeMap<JobId, RegenerateParams>>,
     publish_audiobook: Mutex<BTreeMap<JobId, PublishParams>>,
+    update_book: Mutex<BTreeMap<JobId, (BookId, crate::ports::extraction::ExtractionSource, bool)>>,
+    extend_transcript: Mutex<BTreeMap<JobId, TranscriptId>>,
     fail_next: Mutex<bool>,
 }
 
 impl InMemoryJobQueue {
+    /// Returns the `(book, source, dry_run)` [`JobQueue::enqueue_update_book`]
+    /// was called with for `id`, if any.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn update_book_params(
+        &self,
+        id: JobId,
+    ) -> Option<(BookId, crate::ports::extraction::ExtractionSource, bool)> {
+        self.update_book.lock().unwrap().get(&id).cloned()
+    }
+
+    /// Returns the transcript [`JobQueue::enqueue_extend_transcript`] was
+    /// called with for `id`, if any.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn extend_transcript_transcript(&self, id: JobId) -> Option<TranscriptId> {
+        self.extend_transcript.lock().unwrap().get(&id).copied()
+    }
+
     /// Returns `true` if [`JobQueue::cancel`] has been called for `id`.
     ///
     /// # Panics
@@ -952,6 +977,38 @@ impl JobQueue for InMemoryJobQueue {
             return Err(err);
         }
         self.publish_audiobook.lock().unwrap().insert(job, params);
+        Ok(())
+    }
+
+    async fn enqueue_update_book(
+        &self,
+        job: JobId,
+        book: BookId,
+        source: crate::ports::extraction::ExtractionSource,
+        dry_run: bool,
+    ) -> Result<(), JobQueueError> {
+        if let Some(err) = self.take_failure() {
+            return Err(err);
+        }
+        self.update_book
+            .lock()
+            .unwrap()
+            .insert(job, (book, source, dry_run));
+        Ok(())
+    }
+
+    async fn enqueue_extend_transcript(
+        &self,
+        job: JobId,
+        transcript: TranscriptId,
+    ) -> Result<(), JobQueueError> {
+        if let Some(err) = self.take_failure() {
+            return Err(err);
+        }
+        self.extend_transcript
+            .lock()
+            .unwrap()
+            .insert(job, transcript);
         Ok(())
     }
 
@@ -1753,10 +1810,21 @@ impl crate::ports::extraction::SpeakerDetector for FakeSpeakerDetector {
 #[derive(Debug, Default)]
 pub struct FakeM4bWriter {
     last_write: Mutex<Option<(TranscriptId, Vec<String>)>>,
+    last_append: Mutex<Option<(TranscriptId, M4bBase, Vec<String>)>>,
     fail_next: Mutex<bool>,
 }
 
 impl FakeM4bWriter {
+    /// Returns the `(transcript, base, clip handles)` the most recent
+    /// [`M4bWriter::append`] call was given, if any.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn last_append(&self) -> Option<(TranscriptId, M4bBase, Vec<String>)> {
+        self.last_append.lock().unwrap().clone()
+    }
+
     /// Returns the `(transcript, clip handles)` the most recent
     /// [`M4bWriter::write`] call was given, if any.
     ///
@@ -1808,6 +1876,34 @@ impl M4bWriter for FakeM4bWriter {
         *self.last_write.lock().unwrap() = Some((transcript, handles));
         Ok(Some(format!("m4b://{transcript}")))
     }
+
+    async fn append(
+        &self,
+        transcript: TranscriptId,
+        base: &M4bBase,
+        _spec: &domain::m4b::M4bSpec,
+        clips: &[MuxClip],
+        progress: &dyn MuxProgress,
+    ) -> Result<Option<String>, M4bWriterError> {
+        if self.take_failure() {
+            return Err(M4bWriterError(
+                std::io::Error::other("simulated writer failure").into(),
+            ));
+        }
+        for count in 1..=clips.len() {
+            if progress.clips_encoded(count).await == MuxControl::Stop {
+                return Ok(None);
+            }
+        }
+        for count in 1..=clips.len() {
+            if progress.clips_written(count).await == MuxControl::Stop {
+                return Ok(None);
+            }
+        }
+        let handles = clips.iter().map(|clip| clip.handle.clone()).collect();
+        *self.last_append.lock().unwrap() = Some((transcript, base.clone(), handles));
+        Ok(Some(format!("m4b://{transcript}")))
+    }
 }
 
 /// A fake [`LibraryPublisher`]: records what it was asked to do and returns
@@ -1822,6 +1918,7 @@ impl M4bWriter for FakeM4bWriter {
 ///   ([`Self::retrieved`]).
 /// - [`LibraryPublisher::remove`] records the handle ([`Self::removed`]).
 /// - [`LibraryPublisher::discard`] records the handle ([`Self::discarded`]).
+/// - [`LibraryPublisher::moved`] records `(old, new)` ([`Self::moved_calls`]).
 ///
 /// Call [`Self::fail_next`] to make the next [`LibraryPublisher::upload`]
 /// call return [`LibraryPublisherError`] instead of succeeding.
@@ -1831,10 +1928,42 @@ pub struct FakeLibraryPublisher {
     retrieved: Mutex<Vec<(String, String)>>,
     removed: Mutex<Vec<String>>,
     discarded: Mutex<Vec<String>>,
+    moved: Mutex<Vec<(String, String)>>,
     fail_next: Mutex<bool>,
+    absent: Mutex<Vec<String>>,
+    fail_presence: Mutex<bool>,
+    presence_checks: Mutex<Vec<Vec<String>>>,
 }
 
 impl FakeLibraryPublisher {
+    /// Makes [`LibraryPublisher::present`] answer `false` for `handle`.
+    /// Every other handle is present.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    pub fn mark_absent(&self, handle: &str) {
+        self.absent.lock().unwrap().push(handle.to_owned());
+    }
+
+    /// Makes the next [`LibraryPublisher::present`] call return
+    /// [`LibraryPublisherError`].
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    pub fn fail_presence(&self) {
+        *self.fail_presence.lock().unwrap() = true;
+    }
+
+    /// Returns the handles of every [`LibraryPublisher::present`] call, in
+    /// order.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn presence_checks(&self) -> Vec<Vec<String>> {
+        self.presence_checks.lock().unwrap().clone()
+    }
+
     /// Returns every `(audio, placement)` [`LibraryPublisher::upload`] was
     /// called with, in order.
     ///
@@ -1873,6 +2002,16 @@ impl FakeLibraryPublisher {
     #[must_use]
     pub fn discarded(&self) -> Vec<String> {
         self.discarded.lock().unwrap().clone()
+    }
+
+    /// Returns every `(old, new)` [`LibraryPublisher::moved`] was called
+    /// with, in order.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn moved_calls(&self) -> Vec<(String, String)> {
+        self.moved.lock().unwrap().clone()
     }
 
     /// Makes the next [`LibraryPublisher::upload`] call on `self` return
@@ -1936,6 +2075,28 @@ impl LibraryPublisher for FakeLibraryPublisher {
     async fn discard(&self, audio: &str) -> Result<(), LibraryPublisherError> {
         self.discarded.lock().unwrap().push(audio.to_owned());
         Ok(())
+    }
+
+    async fn moved(&self, old: &str, new: &str) -> Result<(), LibraryPublisherError> {
+        self.moved
+            .lock()
+            .unwrap()
+            .push((old.to_owned(), new.to_owned()));
+        Ok(())
+    }
+
+    async fn present(&self, published: &[String]) -> Result<Vec<bool>, LibraryPublisherError> {
+        self.presence_checks
+            .lock()
+            .unwrap()
+            .push(published.to_vec());
+        if std::mem::take(&mut *self.fail_presence.lock().unwrap()) {
+            return Err(LibraryPublisherError(
+                std::io::Error::other("simulated presence failure").into(),
+            ));
+        }
+        let absent = self.absent.lock().unwrap();
+        Ok(published.iter().map(|h| !absent.contains(h)).collect())
     }
 }
 

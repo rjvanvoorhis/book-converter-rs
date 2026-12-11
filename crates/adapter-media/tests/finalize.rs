@@ -16,7 +16,7 @@ use std::{
 
 use adapter_media::FfmpegM4bWriter;
 use app::{
-    ports::media::{M4bWriter, M4bWriterError, MuxClip, MuxControl, MuxProgress},
+    ports::media::{M4bBase, M4bWriter, M4bWriterError, MuxClip, MuxControl, MuxProgress},
     testing::RecordingMuxProgress,
 };
 use domain::{
@@ -466,4 +466,104 @@ async fn write_fails_cleanly_when_ffmpeg_is_missing() {
         .unwrap_err();
     assert!(matches!(err, M4bWriterError(_)));
     assert!(err.to_string().contains("not found"), "{err}");
+}
+
+/// Each chapter's title, as `ffprobe` reads it back from the file.
+async fn chapter_titles(path: &Path) -> Vec<String> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "chapter_tags=title",
+            "-of",
+            "default=noprint_wrappers=1",
+            path.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .expect("ffprobe must be installed to run this test");
+    assert!(output.status.success(), "ffprobe failed to read the m4b");
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("TAG:title="))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn append_keeps_leading_chapters_and_replaces_the_rest() {
+    let temp = tempfile::tempdir().unwrap();
+    let transcript_id = TranscriptId::from_uuid(Uuid::from_u128(5000));
+    let out = temp.path().join("out");
+    let writer = FfmpegM4bWriter::new(&out);
+
+    // A three-chapter book, one second each.
+    let first_dir = temp.path().join("first");
+    std::fs::create_dir_all(&first_dir).unwrap();
+    let (spec, clips) = one_second_clips(&first_dir, transcript_id, &[0, 1, 2]).await;
+    let destination = writer
+        .write(
+            transcript_id,
+            &spec,
+            &clips,
+            &RecordingMuxProgress::default(),
+        )
+        .await
+        .unwrap()
+        .expect("nothing asked the writer to stop");
+    let original = probe(Path::new(&destination)).await;
+    assert_eq!(original.chapter_starts.len(), 3);
+
+    // The same transcript, now four chapters: keep the first two of the
+    // file, and give the writer new audio for chapters 2 and 3.
+    let second_dir = temp.path().join("second");
+    std::fs::create_dir_all(&second_dir).unwrap();
+    let (spec, new_clips) = one_second_clips(&second_dir, transcript_id, &[0, 1, 2, 3]).await;
+    let base = M4bBase {
+        handle: destination.clone(),
+        chapters: 2,
+    };
+    let appended = writer
+        .append(
+            transcript_id,
+            &base,
+            &spec,
+            &new_clips[2..],
+            &RecordingMuxProgress::default(),
+        )
+        .await
+        .unwrap()
+        .expect("nothing asked the writer to stop");
+    assert_eq!(appended, destination, "the m4b is replaced in place");
+
+    // The whole file decodes without a single complaint.
+    let decoded = Command::new("ffmpeg")
+        .args(["-v", "error", "-i", &appended, "-f", "null", "-"])
+        .output()
+        .await
+        .unwrap();
+    assert!(decoded.status.success());
+    assert_eq!(String::from_utf8_lossy(&decoded.stderr), "");
+
+    assert_eq!(
+        chapter_titles(Path::new(&appended)).await,
+        ["Chapter 0", "Chapter 1", "Chapter 2", "Chapter 3"]
+    );
+    let probed = probe(Path::new(&appended)).await;
+    assert_eq!(probed.chapter_starts.len(), 4);
+    for kept in 0..2 {
+        assert!(
+            (probed.chapter_starts[kept] - original.chapter_starts[kept]).abs() < 0.001,
+            "chapter {kept} moved: {} then {}",
+            original.chapter_starts[kept],
+            probed.chapter_starts[kept]
+        );
+    }
+    assert!(
+        (4.0..4.6).contains(&probed.duration_secs),
+        "expected ~4s of audio plus a little at each join, got {}",
+        probed.duration_secs
+    );
 }

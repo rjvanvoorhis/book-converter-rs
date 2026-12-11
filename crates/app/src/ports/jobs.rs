@@ -101,7 +101,8 @@ pub struct JobQueueError(#[source] pub Box<dyn std::error::Error + Send + Sync>)
 /// One `enqueue_*` method per job kind, each taking that kind's own
 /// parameter type (`enqueue_extract_book`, `enqueue_extract_speakers`,
 /// `enqueue_generate_audiobook`, `enqueue_analyze_segments`,
-/// `enqueue_regenerate_segments`, `enqueue_publish_audiobook` so far; later rounds add more) rather than
+/// `enqueue_regenerate_segments`, `enqueue_publish_audiobook`,
+/// `enqueue_update_book`, `enqueue_extend_transcript` so far; later rounds add more) rather than
 /// one generic method over a shared payload type. Per
 /// `docs/architecture.md`'s one-process decision, the worker that dequeues
 /// this runs in the same process — there's no serialization boundary to
@@ -209,6 +210,31 @@ pub trait JobQueue {
         params: PublishParams,
     ) -> impl Future<Output = Result<(), JobQueueError>> + Send;
 
+    /// Enqueues an `UpdateBook` job's parameters for the worker to pick up:
+    /// the book to update, where its new copy is, and whether this is a dry
+    /// run that saves nothing.
+    ///
+    /// # Errors
+    /// [`JobQueueError`] if the queue fails.
+    fn enqueue_update_book(
+        &self,
+        job: JobId,
+        book: BookId,
+        source: ExtractionSource,
+        dry_run: bool,
+    ) -> impl Future<Output = Result<(), JobQueueError>> + Send;
+
+    /// Enqueues an `ExtendTranscript` job's parameters for the worker to
+    /// pick up.
+    ///
+    /// # Errors
+    /// [`JobQueueError`] if the queue fails.
+    fn enqueue_extend_transcript(
+        &self,
+        job: JobId,
+        transcript: TranscriptId,
+    ) -> impl Future<Output = Result<(), JobQueueError>> + Send;
+
     /// Requests that `id`'s work stop, if it's queued or running. A no-op if
     /// the queue has nothing for `id` (e.g. it already finished).
     ///
@@ -281,6 +307,24 @@ impl<T: JobQueue + Sync> JobQueue for &T {
         params: PublishParams,
     ) -> impl Future<Output = Result<(), JobQueueError>> + Send {
         (**self).enqueue_publish_audiobook(job, params)
+    }
+
+    fn enqueue_update_book(
+        &self,
+        job: JobId,
+        book: BookId,
+        source: ExtractionSource,
+        dry_run: bool,
+    ) -> impl Future<Output = Result<(), JobQueueError>> + Send {
+        (**self).enqueue_update_book(job, book, source, dry_run)
+    }
+
+    fn enqueue_extend_transcript(
+        &self,
+        job: JobId,
+        transcript: TranscriptId,
+    ) -> impl Future<Output = Result<(), JobQueueError>> + Send {
+        (**self).enqueue_extend_transcript(job, transcript)
     }
 
     fn cancel(&self, id: JobId) -> impl Future<Output = Result<(), JobQueueError>> + Send {

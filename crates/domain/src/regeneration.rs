@@ -49,10 +49,10 @@ pub enum RegenerateProblem {
     /// A requested segment isn't in the transcript.
     #[error("no such segment: {0}")]
     UnknownSegment(SegmentId),
-    /// The transcript has been finalized: its clips are gone and its audio
-    /// can no longer change.
-    #[error("the transcript has been finalized and can no longer be edited")]
-    Finalized,
+    /// The segment is already in the finished audiobook: its clip is gone and
+    /// its audio can no longer change.
+    #[error("segment {0} is already in the finished audiobook and can no longer be edited")]
+    Sealed(SegmentId),
     /// A requested spoken-text override is empty or blank.
     #[error("segment {0}: spoken text must not be empty")]
     EmptySpokenText(SegmentId),
@@ -88,12 +88,11 @@ impl RegenerationTarget {
 ///
 /// # Errors
 /// Returns every problem found, not just the first:
-/// - [`RegenerateProblem::Finalized`] alone if `transcript` has been
-///   finalized; nothing else is worth reporting about a request that can
-///   never run.
 /// - [`RegenerateProblem::NoSegments`] if `params.targets` is empty.
 /// - [`RegenerateProblem::UnknownSegment`] for each requested segment that
 ///   isn't in `transcript`.
+/// - [`RegenerateProblem::Sealed`] for each requested segment that is
+///   already sealed into the finished audiobook.
 /// - [`RegenerateProblem::EmptySpokenText`] for each [`SpokenEdit::Set`]
 ///   that is blank.
 ///
@@ -217,14 +216,18 @@ impl RegenerationTarget {
 ///     ]),
 /// );
 ///
-/// // A finalized transcript can't be regenerated at all.
+/// // Sealed segments can't be regenerated; each one is reported.
 /// let mut finalized = transcript.clone();
 /// finalized.mark_finalized();
 /// let mut targets = BTreeMap::new();
 /// targets.insert(SegmentId::new(0), TargetEdit::default());
+/// targets.insert(SegmentId::new(1), TargetEdit::default());
 /// assert_eq!(
 ///     plan_regeneration(&RegenerateParams { transcript: id, targets }, &finalized),
-///     Err(vec![RegenerateProblem::Finalized]),
+///     Err(vec![
+///         RegenerateProblem::Sealed(SegmentId::new(0)),
+///         RegenerateProblem::Sealed(SegmentId::new(1)),
+///     ]),
 /// );
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -232,9 +235,6 @@ pub fn plan_regeneration(
     params: &RegenerateParams,
     transcript: &Transcript,
 ) -> Result<Vec<RegenerationTarget>, Vec<RegenerateProblem>> {
-    if transcript.is_finalized() {
-        return Err(vec![RegenerateProblem::Finalized]);
-    }
     if params.targets.is_empty() {
         return Err(vec![RegenerateProblem::NoSegments]);
     }
@@ -246,6 +246,10 @@ pub fn plan_regeneration(
             problems.push(RegenerateProblem::UnknownSegment(id));
             continue;
         };
+        if transcript.is_sealed(id) {
+            problems.push(RegenerateProblem::Sealed(id));
+            continue;
+        }
         let spoken = match &edit.spoken {
             SpokenEdit::Keep => segment.spoken.clone(),
             SpokenEdit::Clear => None,

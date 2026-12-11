@@ -21,13 +21,20 @@
 //!   trak          chapter titles as a `QuickTime` text track (Apple players)
 //!   udta/chpl     the same chapters as a Nero chapter list (most others)
 //! ```
+//!
+//! The layout is the same however the audio arrives: it may begin with
+//! frames copied, as they are, from an earlier m4b this writer produced (see
+//! [`BaseAudio`]), followed by frames from ADTS parts.
 
 use std::path::Path;
 
 use app::ports::media::{MuxControl, MuxProgress};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use crate::adts::{self, AudioFormat};
+use crate::{
+    adts::{self, AudioFormat},
+    mp4_read::SourceAudio,
+};
 
 /// One encoded part to copy in, in order.
 pub struct PartFile<'a> {
@@ -37,12 +44,29 @@ pub struct PartFile<'a> {
     pub clips: usize,
 }
 
+/// Leading audio copied, frame for frame, from an existing m4b.
+pub struct BaseAudio<'a> {
+    /// The m4b.
+    pub path: &'a Path,
+    /// Its frame table, from [`crate::mp4_read::read`].
+    pub source: &'a SourceAudio,
+    /// How many leading frames to copy.
+    pub frames: u64,
+}
+
+/// Where a chapter begins.
+#[derive(Clone, Copy)]
+pub enum ChapterStart {
+    /// At this frame of the finished file (a chapter kept from the base).
+    Frame(u64),
+    /// Where this part (an index into the parts given to [`write`]) begins.
+    Part(usize),
+}
+
 /// One chapter mark.
 pub struct Chapter<'a> {
     pub title: &'a str,
-    /// The chapter begins where this part (an index into the parts given to
-    /// [`write`]) does.
-    pub first_part: usize,
+    pub start: ChapterStart,
 }
 
 /// What a player shows for the book as a whole.
@@ -70,6 +94,17 @@ pub enum Mp4Error {
     /// parts before it; one track can't hold both.
     #[error("audio part has a different audio format than the parts before it: {path}")]
     MixedFormats { path: String },
+    /// A file that was meant to be an audiobook this writer produced isn't
+    /// one it can read back.
+    #[error("can't read {path} as an audiobook this app wrote: {reason}")]
+    Unreadable { path: String, reason: &'static str },
+    /// A file has fewer chapters than the caller wanted to keep from it.
+    #[error("{path} has {found} chapters, but {wanted} were to be kept")]
+    TooFewChapters {
+        path: String,
+        wanted: usize,
+        found: usize,
+    },
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -85,13 +120,18 @@ const CHUNK_TARGET: u64 = 1024 * 1024;
 /// The movie-level timescale: milliseconds.
 const MOVIE_TIMESCALE: u32 = 1000;
 
-/// Writes `parts`, in order, as one m4b at `destination` with `chapters`,
-/// telling `progress` how many clips are in the file after each part.
+/// Writes `base`'s leading frames (if any) and then `parts`, in order, as one
+/// m4b at `destination` with `chapters`, telling `progress` how many clips
+/// are in the file after each part.
+///
+/// `base`'s file is closed before this returns, so the caller may rename
+/// `destination` over it (Windows refuses to replace an open file).
 ///
 /// Answers [`MuxControl::Stop`] as soon as `progress` does. Then, and on
 /// any error, `destination` is left incomplete for the caller to delete.
 pub async fn write(
     destination: &Path,
+    base: Option<BaseAudio<'_>>,
     parts: &[PartFile<'_>],
     chapters: &[Chapter<'_>],
     tags: &Tags<'_>,
@@ -112,6 +152,9 @@ pub async fn write(
     file.write_all(&head).await?;
 
     let mut audio = Audio::starting_at(head.len() as u64);
+    if let Some(base) = &base {
+        copy_base(&mut file, &mut audio, base).await?;
+    }
     let mut part_starts = Vec::with_capacity(parts.len());
     let mut clips_written = 0;
     for part in parts {
@@ -130,7 +173,10 @@ pub async fn write(
 
     let chapter_starts: Vec<u64> = chapters
         .iter()
-        .map(|chapter| part_starts.get(chapter.first_part).copied().unwrap_or(0))
+        .map(|chapter| match chapter.start {
+            ChapterStart::Frame(frame) => frame,
+            ChapterStart::Part(part) => part_starts.get(part).copied().unwrap_or(0),
+        })
         .collect();
     let titles = Titles {
         offset: titles_offset,
@@ -148,6 +194,36 @@ pub async fn write(
     file.flush().await?;
     file.sync_all().await?;
     Ok(MuxControl::Continue)
+}
+
+/// Copies the first `base.frames` frames of an earlier m4b into the file,
+/// chunk by chunk, and records them in `audio`. The base file is closed when
+/// this returns.
+async fn copy_base(
+    file: &mut tokio::fs::File,
+    audio: &mut Audio,
+    base: &BaseAudio<'_>,
+) -> Result<(), Mp4Error> {
+    let mut input = tokio::fs::File::open(base.path).await?;
+    let mut copied = 0_usize;
+    let wanted = usize::try_from(base.frames).unwrap_or(usize::MAX);
+    for &(offset, count) in &base.source.chunks {
+        if copied >= wanted {
+            break;
+        }
+        let take = usize::try_from(count)
+            .unwrap_or(usize::MAX)
+            .min(wanted - copied);
+        let sizes = &base.source.sizes[copied..copied + take];
+        let bytes: u64 = sizes.iter().map(|&size| u64::from(size)).sum();
+        input.seek(std::io::SeekFrom::Start(offset)).await?;
+        let mut payload = vec![0; usize::try_from(bytes).unwrap_or(usize::MAX)];
+        input.read_exact(&mut payload).await?;
+        audio.take_frames(base.source.format, sizes, base.path)?;
+        file.write_all(&payload).await?;
+        copied += take;
+    }
+    Ok(())
 }
 
 /// The 16 bytes between `ftyp` and `mdat`'s contents, for an `mdat` that
@@ -239,14 +315,38 @@ impl Audio {
             let size =
                 u32::try_from(frame.payload.len()).expect("an ADTS frame is at most 8191 bytes");
             payload.extend_from_slice(frame.payload);
-            self.sizes.push(size);
-            self.offset += u64::from(size);
-            self.chunk_frames += 1;
-            if self.offset - self.chunk_start >= CHUNK_TARGET {
-                self.end_chunk();
-            }
+            self.push_frame(size);
         }
         Ok(payload)
+    }
+
+    /// Records frames copied from an existing m4b, of the given `sizes`, as
+    /// `take_part` does for an ADTS part's.
+    fn take_frames(
+        &mut self,
+        format: AudioFormat,
+        sizes: &[u32],
+        path: &Path,
+    ) -> Result<(), Mp4Error> {
+        if *self.format.get_or_insert(format) != format {
+            return Err(Mp4Error::MixedFormats {
+                path: path.to_string_lossy().into_owned(),
+            });
+        }
+        for &size in sizes {
+            self.push_frame(size);
+        }
+        Ok(())
+    }
+
+    /// Records one frame of `size` bytes landing at the current offset.
+    fn push_frame(&mut self, size: u32) {
+        self.sizes.push(size);
+        self.offset += u64::from(size);
+        self.chunk_frames += 1;
+        if self.offset - self.chunk_start >= CHUNK_TARGET {
+            self.end_chunk();
+        }
     }
 
     fn end_chunk(&mut self) {

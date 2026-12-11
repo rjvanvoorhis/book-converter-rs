@@ -1,5 +1,5 @@
 //! The `jobs` resource: `POST /jobs` creates one (dispatching on a `kind`
-//! tag in the body to whichever of the eight job kinds that has a
+//! tag in the body to whichever of the ten job kinds that has a
 //! `Start*`/`Run*` pair built in `app` — only `CleanSegments` has no `kind`
 //! here, since `app::use_cases::jobs` has no implementation for it yet,
 //! nothing to call). `GET /jobs`, `GET
@@ -43,8 +43,8 @@ use app::{
             RunFinalizeAudiobook, StartFinalizeAudiobook, StartFinalizeAudiobookError,
         },
         generate_audiobook::{
-            GatherContextError, RunGenerateAudiobook, StartGenerateAudiobook,
-            StartGenerateAudiobookError,
+            GatherContextError, RunGenerateAudiobook, StartExtendTranscript,
+            StartExtendTranscriptError, StartGenerateAudiobook, StartGenerateAudiobookError,
         },
         generate_sample::{RunGenerateSample, StartGenerateSample, StartGenerateSampleError},
         publish_audiobook::{
@@ -53,6 +53,9 @@ use app::{
         },
         regenerate_segments::{
             RunRegenerateSegments, StartRegenerateSegments, StartRegenerateSegmentsError,
+        },
+        update_book::{
+            BookUpdateReport, ChapterSummary, RunUpdateBook, StartUpdateBook, StartUpdateBookError,
         },
     },
 };
@@ -75,6 +78,8 @@ fn job_kind_str(kind: JobKind) -> &'static str {
         JobKind::FinalizeAudiobook => "finalize_audiobook",
         JobKind::GenerateSample => "generate_sample",
         JobKind::PublishAudiobook => "publish_audiobook",
+        JobKind::UpdateBook => "update_book",
+        JobKind::ExtendTranscript => "extend_transcript",
     }
 }
 
@@ -100,11 +105,19 @@ pub struct JobDto {
     pub created_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_ms: Option<u64>,
+    /// What an `update_book` job found, once it has finished. Kept in memory
+    /// only, so it is gone after a restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<serde_json::Value>,
     #[serde(rename = "_links")]
     pub links: Links,
 }
 
-fn job_dto(job: &Job, result: Option<crate::state::Link>) -> JobDto {
+fn job_dto(
+    job: &Job,
+    result: Option<crate::state::Link>,
+    report: Option<serde_json::Value>,
+) -> JobDto {
     let href = format!("/jobs/{}", job.id());
     let mut links = vec![Link::get("self", href.clone())];
     if matches!(job.state(), JobState::Queued | JobState::Running { .. }) {
@@ -133,6 +146,7 @@ fn job_dto(job: &Job, result: Option<crate::state::Link>) -> JobDto {
         },
         created_ms: None,
         finished_ms: None,
+        report,
         links: Links(links),
     }
 }
@@ -148,7 +162,11 @@ pub async fn list_jobs(
     let dtos = jobs
         .iter()
         .map(|record| {
-            let mut dto = job_dto(&record.job, state.results.get(record.job.id()));
+            let mut dto = job_dto(
+                &record.job,
+                state.results.get(record.job.id()),
+                state.results.report(record.job.id()),
+            );
             dto.created_ms = record.created_ms;
             dto.finished_ms = record.finished_ms;
             dto
@@ -169,7 +187,7 @@ pub async fn get_job(
         .map_err(|e| ApiError::internal(e.to_string()))?;
     job.map(|j| {
         let result = state.results.get(j.id());
-        Json(job_dto(&j, result))
+        Json(job_dto(&j, result, state.results.report(j.id())))
     })
     .ok_or_else(|| ApiError::not_found(format!("no such job: {id}")))
 }
@@ -241,7 +259,7 @@ pub async fn update_job(
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found(format!("no such job: {id}")))?;
     let result = state.results.get(job.id());
-    Ok(Json(job_dto(&job, result)))
+    Ok(Json(job_dto(&job, result, state.results.report(job.id()))))
 }
 
 #[derive(Deserialize)]
@@ -335,6 +353,15 @@ pub enum CreateJobRequest {
         series: Option<String>,
         #[serde(default)]
         replace: bool,
+    },
+    UpdateBook {
+        book: String,
+        source: ExtractionSourceRequest,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    ExtendTranscript {
+        transcript: String,
     },
 }
 
@@ -467,12 +494,60 @@ impl From<StartRegenerateSegmentsError> for ApiError {
     }
 }
 
+impl From<StartUpdateBookError> for ApiError {
+    fn from(e: StartUpdateBookError) -> Self {
+        match e {
+            StartUpdateBookError::BookNotFound(_) => Self::not_found(e.to_string()),
+            StartUpdateBookError::Books(_)
+            | StartUpdateBookError::Jobs(_)
+            | StartUpdateBookError::Queue(_) => Self::internal(e.to_string()),
+        }
+    }
+}
+
+impl From<StartExtendTranscriptError> for ApiError {
+    fn from(e: StartExtendTranscriptError) -> Self {
+        match e {
+            StartExtendTranscriptError::TranscriptNotFound(_)
+            | StartExtendTranscriptError::BookNotFound(_) => Self::not_found(e.to_string()),
+            StartExtendTranscriptError::NothingToAppend(_) => Self::conflict(e.to_string()),
+            StartExtendTranscriptError::Transcripts(_)
+            | StartExtendTranscriptError::Books(_)
+            | StartExtendTranscriptError::Jobs(_)
+            | StartExtendTranscriptError::Queue(_) => Self::internal(e.to_string()),
+        }
+    }
+}
+
+/// An update's report as the API shows it.
+fn update_report_json(report: &BookUpdateReport) -> serde_json::Value {
+    let chapters = |list: &[ChapterSummary]| -> Vec<serde_json::Value> {
+        list.iter()
+            .map(|chapter| {
+                serde_json::json!({
+                    "index": chapter.index.get(),
+                    "title": chapter.title,
+                })
+            })
+            .collect()
+    };
+    serde_json::json!({
+        "applied": report.applied,
+        "kept": report.kept,
+        "edited": chapters(&report.edited),
+        "dropped": chapters(&report.dropped),
+        "added": chapters(&report.added),
+        "transcripts_trimmed": report.transcripts_trimmed,
+    })
+}
+
 impl From<PublishPreflightError> for ApiError {
     fn from(e: PublishPreflightError) -> Self {
         match e {
             PublishPreflightError::TranscriptNotFound(_)
             | PublishPreflightError::BookNotFound(_) => Self::not_found(e.to_string()),
             PublishPreflightError::Plan(_) => Self::bad_request(e.to_string()),
+            PublishPreflightError::LibraryUnreachable(_) => Self::conflict(e.to_string()),
             PublishPreflightError::Transcripts(_)
             | PublishPreflightError::Books(_)
             | PublishPreflightError::Audio(_)
@@ -522,7 +597,7 @@ pub(crate) async fn fetch_job_dto(state: &AppState, id: JobId) -> Result<JobDto,
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::internal(format!("job {id} vanished immediately after Start")))?;
     let result = state.results.get(job.id());
-    Ok(job_dto(&job, result))
+    Ok(job_dto(&job, result, state.results.report(job.id())))
 }
 
 /// `POST /jobs`
@@ -672,6 +747,9 @@ pub async fn create_job(
                     state.writer.clone(),
                     state.store.clone(),
                     state.store.clone(),
+                    state.store.clone(),
+                    state.store.clone(),
+                    state.publisher.clone(),
                 )
                 .run(job_id, transcript_id)
                 .await;
@@ -782,6 +860,7 @@ pub async fn create_job(
                 state.store.clone(),
                 state.store.clone(),
                 state.store.clone(),
+                publisher.clone(),
                 state.store.clone(),
                 &*state.queue,
                 &state.ids,
@@ -810,6 +889,97 @@ pub async fn create_job(
                     ),
                     Ok(None) => {}
                     Err(e) => eprintln!("PublishAudiobook job {job_id} failed: {e}"),
+                }
+            });
+            job_id
+        }
+        CreateJobRequest::UpdateBook {
+            book,
+            source,
+            dry_run,
+        } => {
+            let book_id = parse::uuid_id(&book, BookId::from_uuid)?;
+            let source: ExtractionSource = source.into();
+            let job_id = StartUpdateBook::new(
+                state.store.clone(),
+                state.store.clone(),
+                &*state.queue,
+                &state.ids,
+            )
+            .run(book_id, source.clone(), dry_run)
+            .await?;
+
+            let state = state.clone();
+            tokio::spawn(async move {
+                let result = RunUpdateBook::new(
+                    state.extractor.clone(),
+                    state.store.clone(),
+                    state.store.clone(),
+                    state.store.clone(),
+                    state.store.clone(),
+                    &state.detector,
+                    state.clips.clone(),
+                    state.store.clone(),
+                )
+                .run(job_id, book_id, source, dry_run)
+                .await;
+                match result {
+                    Ok(report) => {
+                        state
+                            .results
+                            .set_report(job_id, update_report_json(&report));
+                        if report.applied {
+                            state
+                                .results
+                                .set(job_id, "book", format!("/books/{book_id}"));
+                        }
+                    }
+                    Err(e) => eprintln!("UpdateBook job {job_id} failed: {e}"),
+                }
+            });
+            job_id
+        }
+        CreateJobRequest::ExtendTranscript { transcript } => {
+            let transcript_id = parse::uuid_id(&transcript, TranscriptId::from_uuid)?;
+            let job_id = StartExtendTranscript::new(
+                state.store.clone(),
+                state.store.clone(),
+                state.store.clone(),
+                &*state.queue,
+                &state.ids,
+            )
+            .run(transcript_id)
+            .await?;
+
+            let state = state.clone();
+            let default_concurrency = state.default_concurrency;
+            let segment_limits = state.segment_limits;
+            tokio::spawn(async move {
+                let result = RunGenerateAudiobook::new(
+                    state.store.clone(),
+                    state.store.clone(),
+                    state.store.clone(),
+                    state.store.clone(),
+                    state.store.clone(),
+                    &*state.engines,
+                    &*state.voices,
+                    state.clips.clone(),
+                    state.store.clone(),
+                    state.store.clone(),
+                    &state.ids,
+                    segment_limits,
+                    default_concurrency,
+                )
+                .extend(job_id, transcript_id)
+                .await;
+                match result {
+                    Ok(Some(_)) => state.results.set(
+                        job_id,
+                        "transcript",
+                        format!("/transcripts/{transcript_id}"),
+                    ),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("ExtendTranscript job {job_id} failed: {e}"),
                 }
             });
             job_id

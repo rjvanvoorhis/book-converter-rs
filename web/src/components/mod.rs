@@ -26,5 +26,5 @@ pub use sidebar::Sidebar;
 pub use status::{Alert, ErrorBanner};
 pub use vocab::{
     book_stage_look, job_kind_label, job_status_look, AnalysisBadge, BookStageBadge,
-    FinalizedBadge, JobBadge, LibraryBadge, ReviewBadge,
+    FinalizedBadge, JobBadge, LibraryBadge, NewChaptersBadge, ReviewBadge,
 };

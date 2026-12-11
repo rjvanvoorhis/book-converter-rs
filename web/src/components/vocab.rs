@@ -69,6 +69,8 @@ pub fn job_kind_label(kind: &str) -> String {
         "clean_segments" => "Clean segments",
         "finalize_audiobook" => "Finalize audiobook",
         "publish_audiobook" => "Send to library",
+        "update_book" => "Update book",
+        "extend_transcript" => "Narrate new chapters",
         _ => "",
     };
     if !known.is_empty() {
@@ -148,6 +150,18 @@ pub fn FinalizedBadge(
     badge_maybe_glyph(tone, glyph, label)
 }
 
+/// A transcript whose book has chapters it doesn't cover yet. Warning, not
+/// Danger: the audio it has is correct, there is just more to narrate.
+#[component]
+pub fn NewChaptersBadge(count: u32) -> impl IntoView {
+    let label = if count == 1 {
+        "1 new chapter".to_owned()
+    } else {
+        format!("{count} new chapters")
+    };
+    view! { <Badge tone=Tone::Warning glyph=Glyph::Plus label=label /> }
+}
+
 /// The tone, optional glyph, and label for how far a book has got: the one
 /// mapping that [`BookStageBadge`] and the books page's stage filter read.
 ///
@@ -162,6 +176,10 @@ pub const fn book_stage_look(stage: BookStage) -> (Tone, Option<Glyph>, &'static
         BookStage::Generated => (Tone::Info, Some(Glyph::Waveform), "Generated"),
         BookStage::StaleM4b => (Tone::Warning, Some(Glyph::Warning), "Stale m4b"),
         BookStage::Finalized => (Tone::Success, Some(Glyph::Check), "Finalized"),
+        BookStage::MissingFromLibrary => {
+            (Tone::Warning, Some(Glyph::Warning), "Missing from library")
+        }
+        BookStage::LibraryUnknown => (Tone::Neutral, Some(Glyph::Info), "Library unknown"),
         BookStage::InLibrary => (Tone::Success, Some(Glyph::Check), "In library"),
     }
 }
@@ -183,6 +201,16 @@ pub fn LibraryBadge(library: LibraryState) -> impl IntoView {
         LibraryState::InLibrary => {
             badge_maybe_glyph(Tone::Success, Some(Glyph::Check), "In library".to_string())
         }
+        LibraryState::Missing => badge_maybe_glyph(
+            Tone::Warning,
+            Some(Glyph::Warning),
+            "Missing from library".to_string(),
+        ),
+        LibraryState::Unknown => badge_maybe_glyph(
+            Tone::Neutral,
+            Some(Glyph::Info),
+            "Library unknown".to_string(),
+        ),
         LibraryState::OtherTranscript { transcript } => view! {
             <a class=Tone::Info.badge_class() href=format!("/transcripts/{transcript}")>
                 <Icon glyph=Glyph::ArrowRight size=IconSize::Sm />

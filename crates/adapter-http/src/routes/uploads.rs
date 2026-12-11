@@ -74,6 +74,11 @@ fn resolve_relative(root: &Path, relative: &str) -> Result<PathBuf, ApiError> {
     Ok(dest)
 }
 
+/// The largest request body `POST /uploads` accepts. axum's default (2 MB)
+/// is smaller than a long AO3 HTML download (War Games' is 4 MB) or an epub
+/// with images; the handler buffers each file in memory, so the cap stays.
+pub const MAX_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
+
 /// `POST /uploads` — a `multipart/form-data` body with a `kind` field
 /// (`"epub"`, `"ao3"`, or `"folder"`) and either one `file` field (epub, ao3) or one or
 /// more `files` fields, each named by its relative path (folder).

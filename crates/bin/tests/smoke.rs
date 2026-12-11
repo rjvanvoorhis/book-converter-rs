@@ -258,11 +258,21 @@ async fn extract_generate_and_finalize_an_epub_end_to_end() {
         .run(transcript_id)
         .await
         .unwrap();
-    let finalized = RunFinalizeAudiobook::new(&store, &store, &clips, &writer, &store, &store)
-        .run(finalize_job, transcript_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let finalized = RunFinalizeAudiobook::new(
+        &store,
+        &store,
+        &clips,
+        &writer,
+        &store,
+        &store,
+        &store,
+        &store,
+        None::<&app::testing::FakeLibraryPublisher>,
+    )
+    .run(finalize_job, transcript_id)
+    .await
+    .unwrap()
+    .unwrap();
 
     let path = std::path::Path::new(finalized.path());
     assert!(path.exists(), "expected a finished m4b at {path:?}");

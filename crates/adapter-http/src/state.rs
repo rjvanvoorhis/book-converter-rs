@@ -56,7 +56,10 @@ use crate::{
 /// background task when a `Run*` call succeeds; never persisted, same
 /// lifetime as every other in-memory fake here.
 #[derive(Clone, Default)]
-pub struct JobResults(Arc<Mutex<BTreeMap<JobId, Link>>>);
+pub struct JobResults {
+    links: Arc<Mutex<BTreeMap<JobId, Link>>>,
+    reports: Arc<Mutex<BTreeMap<JobId, serde_json::Value>>>,
+}
 
 /// A relation name and href, mirroring [`crate::hal::Link`] minus the
 /// method (a result link is always followed with `GET`).
@@ -73,15 +76,35 @@ impl JobResults {
     /// If the internal lock is poisoned (another thread panicked while
     /// holding it) — not expected in normal operation.
     pub fn set(&self, job: JobId, rel: &'static str, href: String) {
-        self.0.lock().unwrap().insert(job, Link { rel, href });
+        self.links.lock().unwrap().insert(job, Link { rel, href });
     }
 
-    /// Forgets `job`'s result link, if it has one.
+    /// Forgets `job`'s result link and report, if it has them.
     ///
     /// # Panics
     /// If the internal lock is poisoned.
     pub fn remove(&self, job: JobId) {
-        self.0.lock().unwrap().remove(&job);
+        self.links.lock().unwrap().remove(&job);
+        self.reports.lock().unwrap().remove(&job);
+    }
+
+    /// Records `job`'s report (what an `update_book` job found), overwriting
+    /// any previous one. Like the link, it lives only as long as the
+    /// process.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    pub fn set_report(&self, job: JobId, report: serde_json::Value) {
+        self.reports.lock().unwrap().insert(job, report);
+    }
+
+    /// Returns `job`'s report, if it produced one.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn report(&self, job: JobId) -> Option<serde_json::Value> {
+        self.reports.lock().unwrap().get(&job).cloned()
     }
 
     /// Returns `job`'s result link, if it's succeeded and produced one.
@@ -90,7 +113,7 @@ impl JobResults {
     /// If the internal lock is poisoned.
     #[must_use]
     pub fn get(&self, job: JobId) -> Option<Link> {
-        self.0.lock().unwrap().get(&job).cloned()
+        self.links.lock().unwrap().get(&job).cloned()
     }
 }
 

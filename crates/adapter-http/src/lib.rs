@@ -34,6 +34,7 @@ pub mod state;
 
 use axum::{
     Router,
+    extract::DefaultBodyLimit,
     routing::{get, post, put},
 };
 use tower_http::cors::CorsLayer;
@@ -48,7 +49,11 @@ pub fn router(state: AppState) -> Router {
             "/jobs",
             post(routes::jobs::create_job).get(routes::jobs::list_jobs),
         )
-        .route("/uploads", post(routes::uploads::create_upload))
+        .route(
+            "/uploads",
+            post(routes::uploads::create_upload)
+                .layer(DefaultBodyLimit::max(routes::uploads::MAX_UPLOAD_BYTES)),
+        )
         .route(
             "/jobs/{id}",
             get(routes::jobs::get_job)
@@ -61,6 +66,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/books/{id}/chapters/{index}",
             put(routes::library::rename_chapter),
+        )
+        .route(
+            "/books/{id}/library-link",
+            get(routes::library::get_library_link).put(routes::library::put_library_link),
         )
         .route(
             "/books/{id}/attribution",

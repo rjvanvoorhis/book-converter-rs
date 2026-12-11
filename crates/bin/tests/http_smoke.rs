@@ -1,7 +1,9 @@
 //! A real end-to-end smoke test for `adapter_http`'s router as wired up
 //! by `main.rs`: drives `POST /jobs` (`extract_book` ->
 //! `generate_audiobook` -> `finalize_audiobook` -> `regenerate_segments` ->
-//! `publish_audiobook`, the last against a `wiremock` Audiobookshelf),
+//! `publish_audiobook`, the last against a `wiremock` Audiobookshelf; and a
+//! second test that updates a published book with a new chapter
+//! (`update_book`, `extend_transcript`, an appending `finalize_audiobook`)),
 //! polling `GET /jobs/{id}`
 //! between each the same way a real HTTP client would, against the real
 //! production adapters (`SqliteStore`, `FileClipStore`, `FileBookExtractor`,
@@ -117,6 +119,13 @@ async fn write(path: &Path, contents: &str) {
 /// Writes a minimal one-chapter EPUB3 book (unzipped — `rbook` opens
 /// either form) to `dir`. Same shape as `tests/smoke.rs`'s fixture.
 async fn write_sample_book(dir: &Path) {
+    write_book(dir, &[("Chapter One", "It was a dark and stormy night.")]).await;
+}
+
+/// Writes a minimal EPUB3 book (unzipped — `rbook` opens either form) to
+/// `dir`: one `chapterN.xhtml` per `(title, paragraph text)` entry, listed in
+/// the manifest, the spine and the table of contents.
+async fn write_book(dir: &Path, chapters: &[(&str, &str)]) {
     write(
         &dir.join("META-INF/container.xml"),
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -128,9 +137,22 @@ async fn write_sample_book(dir: &Path) {
     )
     .await;
 
+    let manifest = (1..=chapters.len())
+        .map(|n| {
+            format!(
+                r#"        <item id="chapter{n}" href="chapter{n}.xhtml" media-type="application/xhtml+xml"/>"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let spine = (1..=chapters.len())
+        .map(|n| format!(r#"        <itemref idref="chapter{n}"/>"#))
+        .collect::<Vec<_>>()
+        .join("\n");
     write(
         &dir.join("EPUB/package.opf"),
-        r#"<?xml version="1.0" encoding="UTF-8"?>
+        &format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="3.0">
     <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
         <dc:identifier id="uid">urn:test:http-smoke-book</dc:identifier>
@@ -141,40 +163,58 @@ async fn write_sample_book(dir: &Path) {
     </metadata>
     <manifest>
         <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
-        <item id="chapter1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+{manifest}
     </manifest>
     <spine>
-        <itemref idref="chapter1"/>
+{spine}
     </spine>
-</package>"#,
+</package>"#
+        ),
     )
     .await;
 
+    let toc = chapters
+        .iter()
+        .enumerate()
+        .map(|(i, (title, _))| {
+            format!(
+                r#"<li><a href="chapter{n}.xhtml">{title}</a></li>"#,
+                n = i + 1
+            )
+        })
+        .collect::<Vec<_>>()
+        .concat();
     write(
         &dir.join("EPUB/nav.xhtml"),
-        r#"<?xml version="1.0" encoding="UTF-8"?>
+        &format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
 <head><title>Table of Contents</title></head>
 <body>
 <nav epub:type="toc">
-    <ol><li><a href="chapter1.xhtml">Chapter One</a></li></ol>
+    <ol>{toc}</ol>
 </nav>
 </body>
-</html>"#,
+</html>"#
+        ),
     )
     .await;
 
-    write(
-        &dir.join("EPUB/chapter1.xhtml"),
-        r#"<?xml version="1.0" encoding="UTF-8"?>
+    for (i, (title, text)) in chapters.iter().enumerate() {
+        write(
+            &dir.join(format!("EPUB/chapter{}.xhtml", i + 1)),
+            &format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml">
-<head><title>Chapter One</title></head>
+<head><title>{title}</title></head>
 <body>
-<p>It was a dark and stormy night.</p>
+<p>{text}</p>
 </body>
-</html>"#,
-    )
-    .await;
+</html>"#
+            ),
+        )
+        .await;
+    }
 }
 
 /// Sends one request through `router` (cloning it first — `oneshot`
@@ -348,15 +388,10 @@ async fn extract_generate_and_finalize_an_epub_over_http() {
     let book_dir = temp.path().join("book");
     write_sample_book(&book_dir).await;
 
-    // A stand-in Audiobookshelf: both publishes below must rescan once each.
+    // A stand-in Audiobookshelf: each publish below rescans once and then
+    // finds the audio in its item list.
     let abs = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(url_path("/api/libraries/lib-1/scan"))
-        .and(header("authorization", "Bearer tok"))
-        .respond_with(ResponseTemplate::new(200).set_body_string("OK"))
-        .expect(2)
-        .mount(&abs)
-        .await;
+    mount_abs(&abs, true, 1).await;
 
     let store = SqliteStore::open_in_memory().unwrap();
     let clips = FileClipStore::new(temp.path().join("clips"));
@@ -396,13 +431,16 @@ async fn extract_generate_and_finalize_an_epub_over_http() {
         SegmentLimits { target_chars: 1000 },
         temp.path().join("uploads"),
     )
-    .with_publisher(AudiobookshelfLibrary::new(
-        reqwest::Client::new(),
-        abs.uri(),
-        "lib-1",
-        "tok",
-        temp.path().join("library"),
-    ));
+    .with_publisher(
+        AudiobookshelfLibrary::new(
+            reqwest::Client::new(),
+            abs.uri(),
+            "lib-1",
+            "tok",
+            temp.path().join("library"),
+        )
+        .with_scan_poll(Duration::from_millis(20)),
+    );
     let router = adapter_http::router(state);
 
     // Step 1: extract, over HTTP.
@@ -769,6 +807,50 @@ async fn extract_generate_and_finalize_an_epub_over_http() {
     let library_files = files_named(&library_root, "HTTP Smoke Test Book.m4b");
     assert_eq!(library_files.len(), 1, "{library_files:?}");
 
+    // The books listing agrees, because the library confirms the audio.
+    let (status, books) = send(&router, "GET", "/books", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed_book = books["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == book_id)
+        .unwrap()
+        .clone();
+    assert_eq!(listed_book["library"], "in_library");
+    assert_eq!(listed_book["in_library"], transcript_id);
+
+    // The server stops listing the audio (say, its folder was moved): the
+    // record stays, but nothing says "in library" any more, and sending is
+    // offered again.
+    abs.reset().await;
+    mount_abs(&abs, false, 0).await;
+    let (status, missing) = send(&router, "GET", &audio_href, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(missing["library"]["state"], "missing");
+    assert!(
+        missing["_links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["rel"] == "publish"),
+        "expected a publish link in {missing}"
+    );
+    let (status, books) = send(&router, "GET", "/books", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let missing_book = books["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == book_id)
+        .unwrap()
+        .clone();
+    assert_eq!(missing_book["library"], "missing");
+    assert!(missing_book["in_library"].is_null());
+    assert_eq!(missing_book["library_transcript"], transcript_id);
+    abs.reset().await;
+    mount_abs(&abs, true, 1).await;
+
     // Served from the library, with Range support.
     let request = Request::builder()
         .method("GET")
@@ -910,6 +992,36 @@ async fn extract_generate_and_finalize_an_epub_over_http() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// Mounts the stand-in Audiobookshelf's scan endpoint (which must be hit
+/// exactly `scans` times) and its item list, which shows audio in the sample
+/// book's library folder only when `listed`.
+async fn mount_abs(abs: &MockServer, listed: bool, scans: u64) {
+    Mock::given(method("POST"))
+        .and(url_path("/api/libraries/lib-1/scan"))
+        .and(header("authorization", "Bearer tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("OK"))
+        .expect(scans)
+        .mount(abs)
+        .await;
+    let results = if listed {
+        json!([{
+            "id": "li-1",
+            "relPath": "Test Author/HTTP Smoke Test Book",
+            "isFile": false,
+            "isMissing": false,
+            "media": { "numAudioFiles": 1, "numTracks": 1 },
+        }])
+    } else {
+        json!([])
+    };
+    Mock::given(method("GET"))
+        .and(url_path("/api/libraries/lib-1/items"))
+        .and(header("authorization", "Bearer tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": results })))
+        .mount(abs)
+        .await;
+}
+
 /// Exercises `POST /uploads` — the only way the web UI feeds `ExtractBook`
 /// a source file, so a user never has to type a server-side path (see
 /// `adapter_http::routes::uploads`'s doc). No real TTS engine or ffmpeg is
@@ -917,6 +1029,7 @@ async fn extract_generate_and_finalize_an_epub_over_http() {
 /// uses `FakeM4bWriter` instead of `FfmpegM4bWriter` and leaves the engine
 /// registry/voice catalog empty.
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn uploads_a_source_and_extracts_a_book_over_http() {
     let temp = tempfile::tempdir().unwrap();
     let store = SqliteStore::open_in_memory().unwrap();
@@ -970,6 +1083,19 @@ async fn uploads_a_source_and_extracts_a_book_over_http() {
     assert_eq!(
         tokio::fs::read(&epub_path).await.unwrap(),
         b"fake epub bytes"
+    );
+
+    // A file over axum's 2 MB default body limit uploads too: a long AO3
+    // HTML download is several megabytes.
+    let large = vec![b'x'; 5 * 1024 * 1024];
+    let (content_type, body) =
+        multipart_body(&[("kind", None, b"ao3"), ("file", Some("long.html"), &large)]);
+    let (status, resp) = send_multipart(&router, "/uploads", &content_type, body).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let large_path = resp["path"].as_str().unwrap().to_owned();
+    assert_eq!(
+        tokio::fs::metadata(&large_path).await.unwrap().len(),
+        5 * 1024 * 1024
     );
 
     // A folder upload's files arrive named by their `webkitRelativePath`
@@ -1144,4 +1270,380 @@ async fn lists_and_imports_a_library_ebook_over_http() {
     assert!(error["error"].as_str().unwrap().contains("nope"), "{error}");
     let (_, jobs) = send(&router, "GET", "/jobs", None).await;
     assert_eq!(jobs["total"], 1);
+}
+
+/// Every chapter of the m4b at `path` as `(title, start in seconds)`, as
+/// `ffprobe` reads it back from the file.
+async fn probe_chapters(path: &str) -> Vec<(String, f64)> {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error", "-show_chapters", "-of", "json", path])
+        .output()
+        .await
+        .expect("ffprobe must be installed to run this test");
+    assert!(output.status.success(), "ffprobe failed to read {path}");
+    let probed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    probed["chapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chapter| {
+            (
+                chapter["tags"]["title"].as_str().unwrap().to_owned(),
+                chapter["start_time"].as_str().unwrap().parse().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// The titles in one list of a finished `update_book` job's `report`.
+fn report_titles(report: &Value, list: &str) -> Vec<String> {
+    report[list]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chapter| chapter["title"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Starts an `update_book` job for `book_id` from the epub folder `source`
+/// and returns its finished job resource, `report` included. The report is
+/// recorded just after the job is marked finished, so this waits for it.
+async fn update_book(router: &Router, book_id: &str, source: &Path, dry_run: bool) -> Value {
+    let (status, created) = send(
+        router,
+        "POST",
+        "/jobs",
+        Some(json!({
+            "kind": "update_book",
+            "book": book_id,
+            "source": { "type": "epub", "path": source.to_str().unwrap() },
+            "dry_run": dry_run,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let job_id = created["id"].as_str().unwrap().to_owned();
+    let mut finished = await_job(router, &job_id).await;
+    for _ in 0..100 {
+        if !finished["report"].is_null() || finished["status"]["status"] != "succeeded" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (_, job) = send(router, "GET", &format!("/jobs/{job_id}"), None).await;
+        finished = job;
+    }
+    finished
+}
+
+/// Runs `kind` (`finalize_audiobook`, `extend_transcript`, ...) on
+/// `transcript_id` and returns the finished job resource.
+async fn run_transcript_job(router: &Router, kind: &str, transcript_id: &str) -> Value {
+    let (status, created) = send(
+        router,
+        "POST",
+        "/jobs",
+        Some(json!({ "kind": kind, "transcript": transcript_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    await_job(router, created["id"].as_str().unwrap()).await
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn update_extend_and_append_over_http() {
+    let temp = tempfile::tempdir().unwrap();
+    let first_dir = temp.path().join("book");
+    write_book(
+        &first_dir,
+        &[
+            ("Chapter One", "The first chapter text."),
+            ("Chapter Two", "The second chapter text."),
+            ("Notes", "Some closing notes."),
+        ],
+    )
+    .await;
+
+    // A stand-in Audiobookshelf that lists this book's folder, so both
+    // publishes below are confirmed: each rescans once.
+    let abs = MockServer::start().await;
+    mount_abs(&abs, true, 2).await;
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let clips = FileClipStore::new(temp.path().join("clips"));
+    let samples = FileVoiceSampleStore::new(temp.path().join("samples"));
+    let writer = FfmpegM4bWriter::new(temp.path().join("audiobooks"));
+
+    let engine_id = "silent-tts";
+    let narrator_voice = VoiceId::parse("test-voice").unwrap();
+    let engines = InMemoryEngineRegistry::default();
+    engines.register(
+        domain::ids::EngineId::parse(engine_id).unwrap(),
+        std::sync::Arc::new(SilentTtsEngine {
+            voice: narrator_voice.clone(),
+        }),
+    );
+    let voices = InMemoryVoiceCatalog::default();
+    voices
+        .store(
+            domain::ids::EngineId::parse(engine_id).unwrap(),
+            vec![narrator_voice.clone()],
+        )
+        .await
+        .unwrap();
+
+    let state = AppState::new(
+        store,
+        clips,
+        samples,
+        writer,
+        FileBookExtractor,
+        QuoteSpeakerDetector::new(),
+        app::testing::FakeAudioProcessor::default(),
+        engines,
+        voices,
+        NonZeroUsize::new(4).unwrap(),
+        SegmentLimits { target_chars: 1000 },
+        temp.path().join("uploads"),
+    )
+    .with_publisher(
+        AudiobookshelfLibrary::new(
+            reqwest::Client::new(),
+            abs.uri(),
+            "lib-1",
+            "tok",
+            temp.path().join("library"),
+        )
+        .with_scan_poll(Duration::from_millis(20)),
+    );
+    let router = adapter_http::router(state);
+    let library_root = std::path::absolute(temp.path().join("library")).unwrap();
+
+    // Step 1: a finished, published book of three chapters.
+    let (status, created) = send(
+        &router,
+        "POST",
+        "/jobs",
+        Some(json!({
+            "kind": "extract_book",
+            "source": { "type": "epub", "path": first_dir.to_str().unwrap() },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let finished = await_job(&router, created["id"].as_str().unwrap()).await;
+    assert_eq!(finished["status"]["status"], "succeeded", "{finished}");
+    let (_, book) = send(&router, "GET", result_href(&finished, "book"), None).await;
+    let book_id = book["id"].as_str().unwrap().to_owned();
+    assert_eq!(book["chapters"].as_array().unwrap().len(), 3);
+
+    let (transcript_id, audio_href) =
+        generate_and_finalize(&router, &book_id, engine_id, &narrator_voice).await;
+    let (_, audio) = send(&router, "GET", &audio_href, None).await;
+    let local_m4b = audio["path"].as_str().unwrap().to_owned();
+    let original = probe_chapters(&local_m4b).await;
+    assert_eq!(original.len(), 3);
+
+    let (status, created) = send(
+        &router,
+        "POST",
+        "/jobs",
+        Some(json!({ "kind": "publish_audiobook", "transcript": transcript_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let finished = await_job(&router, created["id"].as_str().unwrap()).await;
+    assert_eq!(finished["status"]["status"], "succeeded", "{finished}");
+    assert!(
+        !Path::new(&local_m4b).exists(),
+        "the m4b moved to the library"
+    );
+    let in_library = files_named(&library_root, "HTTP Smoke Test Book.m4b");
+    assert_eq!(in_library.len(), 1, "{in_library:?}");
+
+    // The library-link resource, on a second book that is never published:
+    // a linked, published book would ask the library about its work.
+    let (status, created) = send(
+        &router,
+        "POST",
+        "/jobs",
+        Some(json!({
+            "kind": "extract_book",
+            "source": { "type": "epub", "path": first_dir.to_str().unwrap() },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let finished = await_job(&router, created["id"].as_str().unwrap()).await;
+    let (_, other_book) = send(&router, "GET", result_href(&finished, "book"), None).await;
+    let other_id = other_book["id"].as_str().unwrap().to_owned();
+    let link_href = format!("/books/{other_id}/library-link");
+    let (status, _) = send(&router, "GET", &link_href, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, put) = send(
+        &router,
+        "PUT",
+        &link_href,
+        Some(json!({ "work": "work-9" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{put}");
+    assert_eq!(put["work"], "work-9");
+    let (status, got) = send(&router, "GET", &link_href, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got["work"], "work-9");
+    let (status, _) = send(&router, "PUT", &link_href, Some(json!({ "work": "" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let missing = "/books/00000000-0000-0000-0000-000000000001/library-link";
+    let (status, _) = send(&router, "GET", missing, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Step 2: the story was updated. Chapter One's text changed, a Chapter
+    // Three arrived before the notes. A dry run reports and saves nothing.
+    let updated_dir = temp.path().join("updated");
+    write_book(
+        &updated_dir,
+        &[
+            ("Chapter One", "The first chapter text, revised."),
+            ("Chapter Two", "The second chapter text."),
+            ("Chapter Three", "The third chapter text."),
+            ("Notes", "Some closing notes."),
+        ],
+    )
+    .await;
+    let finished = update_book(&router, &book_id, &updated_dir, true).await;
+    assert_eq!(finished["status"]["status"], "succeeded", "{finished}");
+    let report = &finished["report"];
+    assert_eq!(report["applied"], false, "{finished}");
+    assert_eq!(report["kept"], 2);
+    assert_eq!(report_titles(report, "edited"), ["Chapter One"]);
+    assert_eq!(report_titles(report, "dropped"), ["Notes"]);
+    assert_eq!(report_titles(report, "added"), ["Chapter Three", "Notes"]);
+    assert_eq!(report["transcripts_trimmed"], 1);
+    let (_, book) = send(&router, "GET", &format!("/books/{book_id}"), None).await;
+    assert_eq!(book["chapters"].as_array().unwrap().len(), 3);
+
+    // Step 3: applying it keeps the first two chapters exactly as they were
+    // (Chapter One's text is still the old text) and adds the rest.
+    let finished = update_book(&router, &book_id, &updated_dir, false).await;
+    assert_eq!(finished["status"]["status"], "succeeded", "{finished}");
+    let report = &finished["report"];
+    assert_eq!(report["applied"], true, "{finished}");
+    assert_eq!(report["kept"], 2);
+    assert_eq!(report_titles(report, "edited"), ["Chapter One"]);
+    assert_eq!(report_titles(report, "dropped"), ["Notes"]);
+    assert_eq!(report_titles(report, "added"), ["Chapter Three", "Notes"]);
+    let (_, book) = send(&router, "GET", &format!("/books/{book_id}"), None).await;
+    assert_eq!(book["chapters"].as_array().unwrap().len(), 4);
+    assert_eq!(book["chapters"][0]["body"], "The first chapter text.");
+    let (status, listed) = send(
+        &router,
+        "GET",
+        &format!("/books/{book_id}/transcripts"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let summary = &listed["data"][0];
+    assert_eq!(summary["chapters"], 2, "{listed}");
+    assert_eq!(summary["finalized"], true);
+    assert_eq!(summary["sealed_segments"], 2);
+
+    // Step 4: narrate what is new. It is not finalized again until asked,
+    // and there is then nothing left to narrate.
+    let finished = run_transcript_job(&router, "extend_transcript", &transcript_id).await;
+    assert_eq!(finished["status"]["status"], "succeeded", "{finished}");
+    let (_, transcript) = send(
+        &router,
+        "GET",
+        &format!("/transcripts/{transcript_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(transcript["segments"].as_array().unwrap().len(), 4);
+    assert_eq!(transcript["sealed_segments"], 2);
+    assert_eq!(transcript["finalized"], false);
+    let new_clip = transcript["segments"][3]["render"]["clip"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, _) = send(
+        &router,
+        "POST",
+        "/jobs",
+        Some(json!({ "kind": "extend_transcript", "transcript": transcript_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Step 5: finalizing brings the m4b home from the library, appends the
+    // new chapters to it, and puts the updated copy back in the library.
+    let finished = run_transcript_job(&router, "finalize_audiobook", &transcript_id).await;
+    assert_eq!(finished["status"]["status"], "succeeded", "{finished}");
+    let (status, audio) = send(&router, "GET", &audio_href, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(audio["library"]["state"], "in_library", "{audio}");
+    assert!(
+        !audio["_links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["rel"] == "publish"),
+        "unexpected publish link in {audio}"
+    );
+    let in_library = files_named(&library_root, "HTTP Smoke Test Book.m4b");
+    assert_eq!(in_library.len(), 1, "{in_library:?}");
+    assert!(
+        !Path::new(&local_m4b).exists(),
+        "the m4b moved back to the library"
+    );
+    let appended = probe_chapters(in_library[0].to_str().unwrap()).await;
+    let titles: Vec<&str> = appended.iter().map(|(title, _)| title.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["Chapter One", "Chapter Two", "Chapter Three", "Notes"]
+    );
+    for kept in 0..2 {
+        assert!(
+            (appended[kept].1 - original[kept].1).abs() < 0.001,
+            "chapter {kept} moved: {} then {}",
+            original[kept].1,
+            appended[kept].1
+        );
+    }
+    let (_, transcript) = send(
+        &router,
+        "GET",
+        &format!("/transcripts/{transcript_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(transcript["finalized"], true);
+    let request = Request::builder()
+        .method("GET")
+        .uri(format!("/clips/{new_clip}/audio"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Step 7: a source that shares nothing with the book is refused.
+    let other_dir = temp.path().join("other");
+    write_book(
+        &other_dir,
+        &[
+            ("Elsewhere", "Nothing in common."),
+            ("Beyond", "Still nothing."),
+        ],
+    )
+    .await;
+    let finished = update_book(&router, &book_id, &other_dir, false).await;
+    assert_eq!(finished["status"]["status"], "failed", "{finished}");
+    assert!(
+        finished["status"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("shares no leading chapter"),
+        "{finished}"
+    );
 }

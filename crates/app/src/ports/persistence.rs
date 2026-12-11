@@ -162,11 +162,22 @@ pub struct BookOverview {
     pub speakers_detected: bool,
     /// Every transcript generated for it, in no particular order.
     pub transcripts: Vec<TranscriptOverview>,
-    /// The transcript whose audio is in the audiobook library, if any.
-    pub in_library: Option<TranscriptId>,
+    /// What the app recorded about the book's audio being in the audiobook
+    /// library, if anything. A claim, not a fact: the library confirms it.
+    pub library_claim: Option<LibraryClaim>,
     /// The library work this book is linked to
     /// ([`LibraryLink::work`]), if any.
     pub library_work: Option<String>,
+}
+
+/// What the app recorded about a book's audio being in the library.
+/// A claim, not a fact: see `LibraryStanding`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryClaim {
+    /// The transcript recorded as being in the library.
+    pub transcript: TranscriptId,
+    /// The recorded library handle (`LibraryEntry::handle`).
+    pub handle: String,
 }
 
 /// One transcript in a [`BookOverview`].

@@ -317,4 +317,173 @@ impl Book {
         target.set_title(title);
         Ok(())
     }
+
+    /// Keeps the first `kept` chapters exactly as they are and replaces the
+    /// rest with `added`.
+    ///
+    /// # Errors
+    /// [`BookError::UnknownChapter`] if `kept` is past the end;
+    /// [`BookError::NoChapters`] if nothing would be left. Unchanged on error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::book::{Book, BookError, BookSource, Chapter};
+    /// use domain::ids::{BookId, ChapterIdx};
+    /// use uuid::Uuid;
+    ///
+    /// let chapter = |title: &str, body: &str| Chapter::new(Some(title), body.to_owned()).unwrap();
+    /// let mut book = Book::new(
+    ///     BookId::from_uuid(Uuid::nil()),
+    ///     "A Tale",
+    ///     "",
+    ///     BookSource::Epub,
+    ///     vec![chapter("One", "first"), chapter("Two", "second"), chapter("Notes", "n")],
+    /// )?;
+    ///
+    /// book.replace_tail(2, vec![chapter("Three", "third"), chapter("Four", "fourth")])?;
+    /// let titles: Vec<_> = book.chapters().iter().map(|c| c.title().unwrap()).collect();
+    /// assert_eq!(titles, ["One", "Two", "Three", "Four"]);
+    /// assert_eq!(book.chapters()[1].body(), "second");
+    ///
+    /// let before = book.clone();
+    /// assert_eq!(
+    ///     book.replace_tail(9, vec![]),
+    ///     Err(BookError::UnknownChapter(ChapterIdx::new(9)))
+    /// );
+    /// assert_eq!(book.replace_tail(0, vec![]), Err(BookError::NoChapters));
+    /// assert_eq!(book, before);
+    /// # Ok::<(), BookError>(())
+    /// ```
+    pub fn replace_tail(&mut self, kept: usize, added: Vec<Chapter>) -> Result<(), BookError> {
+        if kept > self.chapters.len() {
+            return Err(BookError::UnknownChapter(ChapterIdx::new(
+                u32::try_from(kept).unwrap_or(u32::MAX),
+            )));
+        }
+        if kept == 0 && added.is_empty() {
+            return Err(BookError::NoChapters);
+        }
+        self.chapters.truncate(kept);
+        self.chapters.extend(added);
+        Ok(())
+    }
+}
+
+/// How an updated chapter list lines up with a book's current one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChapterDiff {
+    /// How many of the old chapters stay: `old[..kept]`.
+    pub kept: usize,
+    /// Where the chapters to add start in the new list: `new[added_from..]`.
+    pub added_from: usize,
+    /// The kept old chapters (indices into `old`) whose counterpart in the
+    /// new list differs in title or body.
+    pub edited: Vec<usize>,
+}
+
+/// How many leading chapters of either list may be front matter that lines up
+/// with nothing in the other.
+const FRONT_MATTER: usize = 3;
+
+/// Lines `new` up against `old`. `None` if they share no leading chapter.
+///
+/// The rule:
+///
+/// 1. Two chapters *correspond* if their titles are equal **or** their
+///    bodies are equal. (Two untitled chapters therefore always correspond.)
+///    Titles agree across sources (`Chapter 1`) while bodies don't (an epub's
+///    include chapter notes an HTML download drops), and a retitled chapter
+///    usually keeps its body, so either one is enough.
+/// 2. **Anchor.** Front matter differs between sources, so the lists may be
+///    offset. Find the first pair `(i, j)` with `i < 3`, `j < 3`, both in
+///    range, where `old[i]` corresponds to `new[j]`, trying pairs in order of
+///    increasing `i + j`, then increasing `i`. No such pair: `None`.
+/// 3. **Walk.** Let `span = min(old.len() - i, new.len() - j)`. Let `last` be
+///    the **largest** `k < span` where `old[i + k]` corresponds to
+///    `new[j + k]` (`k = 0` always does). Positions before `last` that don't
+///    correspond are still kept: across sources bodies never match, so one
+///    retitled chapter must not drop everything after it.
+/// 4. `kept = i + last + 1` and `added_from = j + last + 1`. `edited` is
+///    every `i + k` for `k` in `0..=last` whose pair differs in title or in
+///    body.
+///
+/// Comparison is exact: it expects canonicalized text. The known blind spot:
+/// a chapter inserted mid-book among chapters titled only `Chapter N` is
+/// invisible, since every title still lines up.
+///
+/// # Examples
+///
+/// ```
+/// use domain::book::{diff_chapters, Chapter, ChapterDiff};
+///
+/// let chapters = |list: &[(&str, &str)]| -> Vec<Chapter> {
+///     list.iter()
+///         .map(|(title, body)| Chapter::new(Some(title), (*body).to_owned()).unwrap())
+///         .collect()
+/// };
+///
+/// // Across sources: front matter and bodies differ, titles line up.
+/// let old = chapters(&[
+///     ("Title page", "a"),
+///     ("Chapter 1", "b"),
+///     ("Chapter 2", "c"),
+///     ("Notes", "d"),
+///     ("Work details", "e"),
+/// ]);
+/// let new = chapters(&[
+///     ("Summary", "s"),
+///     ("Chapter 1", "b2"),
+///     ("Chapter 2", "c2"),
+///     ("Chapter 3", "f"),
+/// ]);
+/// assert_eq!(
+///     diff_chapters(&old, &new),
+///     Some(ChapterDiff { kept: 3, added_from: 3, edited: vec![1, 2] })
+/// );
+///
+/// // The same source, one chapter longer.
+/// let old = chapters(&[("Summary", "s"), ("Chapter 1", "b")]);
+/// let new = chapters(&[("Summary", "s"), ("Chapter 1", "b"), ("Chapter 2", "c")]);
+/// assert_eq!(
+///     diff_chapters(&old, &new),
+///     Some(ChapterDiff { kept: 2, added_from: 2, edited: vec![] })
+/// );
+///
+/// // A retitled middle chapter with a different body is kept, and reported.
+/// let old = chapters(&[("A", "a"), ("B", "b"), ("C", "c")]);
+/// let new = chapters(&[("A", "a"), ("B2", "b2"), ("C", "c"), ("D", "d")]);
+/// assert_eq!(
+///     diff_chapters(&old, &new),
+///     Some(ChapterDiff { kept: 3, added_from: 3, edited: vec![1] })
+/// );
+///
+/// // Nothing in common.
+/// let other = chapters(&[("X", "x"), ("Y", "y")]);
+/// assert_eq!(diff_chapters(&old, &other), None);
+/// ```
+#[must_use]
+pub fn diff_chapters(old: &[Chapter], new: &[Chapter]) -> Option<ChapterDiff> {
+    let corresponds = |a: &Chapter, b: &Chapter| a.title == b.title || a.body == b.body;
+    let identical = |a: &Chapter, b: &Chapter| a.title == b.title && a.body == b.body;
+
+    let limit_i = old.len().min(FRONT_MATTER);
+    let limit_j = new.len().min(FRONT_MATTER);
+    let (i, j) = (0..=(limit_i + limit_j))
+        .flat_map(|sum| (0..=sum).map(move |i| (i, sum - i)))
+        .find(|&(i, j)| i < limit_i && j < limit_j && corresponds(&old[i], &new[j]))?;
+
+    let span = (old.len() - i).min(new.len() - j);
+    let last = (0..span)
+        .rev()
+        .find(|&k| corresponds(&old[i + k], &new[j + k]))?;
+
+    Some(ChapterDiff {
+        kept: i + last + 1,
+        added_from: j + last + 1,
+        edited: (0..=last)
+            .filter(|&k| !identical(&old[i + k], &new[j + k]))
+            .map(|k| i + k)
+            .collect(),
+    })
 }

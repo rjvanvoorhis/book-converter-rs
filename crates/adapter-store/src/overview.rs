@@ -10,7 +10,8 @@
 use std::collections::{HashMap, HashSet};
 
 use app::ports::persistence::{
-    BookOverview, BookOverviews, BookOverviewsError, Page, PageRequest, TranscriptOverview,
+    BookOverview, BookOverviews, BookOverviewsError, LibraryClaim, Page, PageRequest,
+    TranscriptOverview,
 };
 use domain::ids::{BookId, TranscriptId};
 use rusqlite::{Connection, params, params_from_iter};
@@ -32,10 +33,11 @@ struct AudioRevision {
     revision: u64,
 }
 
-/// The one field of a `library_entries` row the listing needs.
+/// The fields of a `library_entries` row the listing needs.
 #[derive(Deserialize)]
 struct EntryTranscript {
     transcript: String,
+    handle: String,
 }
 
 /// The one field of a `library_links` row the listing needs.
@@ -160,10 +162,16 @@ fn page_of_overviews(
         stmt.query_map(params_from_iter(&ids), |row| row.get(0))?
             .collect::<Result<_, _>>()?
     };
-    let mut in_library: HashMap<String, TranscriptId> = HashMap::new();
+    let mut claims: HashMap<String, LibraryClaim> = HashMap::new();
     for (book, json) in rows_for(conn, "library_entries", &ids)? {
         let entry: EntryTranscript = serde_json::from_str(&json)?;
-        in_library.insert(book, TranscriptId::from_uuid(uuid(&entry.transcript)?));
+        claims.insert(
+            book,
+            LibraryClaim {
+                transcript: TranscriptId::from_uuid(uuid(&entry.transcript)?),
+                handle: entry.handle,
+            },
+        );
     }
     let mut works: HashMap<String, String> = HashMap::new();
     for (book, json) in rows_for(conn, "library_links", &ids)? {
@@ -184,7 +192,7 @@ fn page_of_overviews(
                 words: u64::try_from(words).unwrap_or_default(),
                 speakers_detected: with_speakers.contains(&id),
                 transcripts: transcripts.remove(&book).unwrap_or_default(),
-                in_library: in_library.remove(&id),
+                library_claim: claims.remove(&id),
                 library_work: works.remove(&id),
             })
         })

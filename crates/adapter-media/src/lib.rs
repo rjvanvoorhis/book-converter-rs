@@ -21,6 +21,13 @@
 //! stopped or fails leaves its finished parts behind, so the next attempt
 //! reuses them and encodes only what is missing.
 //!
+//! [`M4bWriter::append`] builds on an existing m4b (one this crate wrote):
+//! its leading chapters are copied, frame for frame and not re-encoded, and
+//! only the new clips are encoded after them. The m4b being read is closed
+//! before the new file is renamed over it, which Windows would refuse
+//! otherwise; a rename that fails because another program has the file open
+//! is reported as [`FfmpegM4bError::DestinationInUse`].
+//!
 //! Separately encoded parts cannot be joined sample-exactly: each begins
 //! with one encoder priming frame and ends padded to a whole frame, which
 //! adds roughly 60 ms of near-silence at every join. Joins fall between
@@ -32,6 +39,7 @@
 mod adts;
 mod analysis;
 mod mp4;
+mod mp4_read;
 mod plan;
 
 use std::{
@@ -42,7 +50,7 @@ use std::{
 };
 
 use app::ports::media::{
-    AudioProcessor, AudioProcessorError, M4bWriter, M4bWriterError, MuxClip, MuxControl,
+    AudioProcessor, AudioProcessorError, M4bBase, M4bWriter, M4bWriterError, MuxClip, MuxControl,
     MuxProgress,
 };
 use domain::{analysis::Finding, duration::Millis, ids::TranscriptId, m4b::M4bSpec};
@@ -94,6 +102,15 @@ pub enum FfmpegM4bError {
     /// Assembling the encoded parts into the m4b failed.
     #[error(transparent)]
     Container(#[from] Mp4Error),
+    /// The finished file couldn't be put in place because the old one is
+    /// open in another program.
+    #[error(
+        "{path} is open in another program (an audiobook server or player?); close it and finalize again"
+    )]
+    DestinationInUse {
+        /// The m4b that couldn't be replaced.
+        path: String,
+    },
     /// Reading or writing a file (a part, a concat list) failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -287,6 +304,59 @@ impl M4bWriter for FfmpegM4bWriter {
         clips: &[MuxClip],
         progress: &dyn MuxProgress,
     ) -> Result<Option<String>, M4bWriterError> {
+        self.build(transcript, None, spec, clips, progress).await
+    }
+
+    async fn append(
+        &self,
+        transcript: TranscriptId,
+        base: &M4bBase,
+        spec: &M4bSpec,
+        clips: &[MuxClip],
+        progress: &dyn MuxProgress,
+    ) -> Result<Option<String>, M4bWriterError> {
+        self.build(transcript, Some(base), spec, clips, progress)
+            .await
+    }
+}
+
+impl FfmpegM4bWriter {
+    /// [`M4bWriter::write`] (no `base`) and [`M4bWriter::append`] (with one).
+    #[allow(clippy::too_many_lines)]
+    async fn build(
+        &self,
+        transcript: TranscriptId,
+        base: Option<&M4bBase>,
+        spec: &M4bSpec,
+        clips: &[MuxClip],
+        progress: &dyn MuxProgress,
+    ) -> Result<Option<String>, M4bWriterError> {
+        // The base is read first, before anything is encoded: a file that
+        // can't be built on should fail in a moment, not after the encode.
+        let source = match base {
+            Some(base) => {
+                let source = mp4_read::read(Path::new(&base.handle))
+                    .await
+                    .map_err(|error| err(error.into()))?;
+                let found = source.chapter_starts.len().min(spec.chapters().len());
+                if base.chapters > found {
+                    return Err(err(Mp4Error::TooFewChapters {
+                        path: base.handle.clone(),
+                        wanted: base.chapters,
+                        found,
+                    }
+                    .into()));
+                }
+                Some(source)
+            }
+            None => None,
+        };
+        let kept = base.map_or(0, |base| base.chapters);
+        // Only what follows the kept chapters is encoded, so only that part
+        // of the spec is planned.
+        let tail = base.map(|_| spec.tail(kept));
+        let planned = tail.as_ref().unwrap_or(spec);
+
         let parts_dir = self.parts_dir(transcript);
         tokio::fs::create_dir_all(&parts_dir).await.map_err(io)?;
 
@@ -304,7 +374,7 @@ impl M4bWriter for FfmpegM4bWriter {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let plan = plan_parts(spec, clips, self.part_target);
+        let plan = plan_parts(planned, clips, self.part_target);
 
         let mut encoded: Vec<Option<PathBuf>> = plan.iter().map(|_| None).collect();
         {
@@ -344,16 +414,39 @@ impl M4bWriter for FfmpegM4bWriter {
                 clips: part.clips.len(),
             })
             .collect();
-        // A chapter starts where the part that carries its mark does.
         let mut chapters = Vec::with_capacity(spec.chapters().len());
-        for (first_part, part) in plan.iter().enumerate() {
-            for mark in &spec.chapters()[part.marks.clone()] {
+        // A chapter kept from the base starts where the file says it does.
+        if let Some(source) = &source {
+            for (mark, &start) in spec.chapters()[..kept].iter().zip(&source.chapter_starts) {
                 chapters.push(mp4::Chapter {
                     title: mark.title.as_deref().unwrap_or_default(),
-                    first_part,
+                    start: mp4::ChapterStart::Frame(start),
                 });
             }
         }
+        // A new chapter starts where the part that carries its mark does.
+        for (first_part, part) in plan.iter().enumerate() {
+            for mark in &planned.chapters()[part.marks.clone()] {
+                chapters.push(mp4::Chapter {
+                    title: mark.title.as_deref().unwrap_or_default(),
+                    start: mp4::ChapterStart::Part(first_part),
+                });
+            }
+        }
+        // The base's audio up to where chapter `kept` begins, or all of it
+        // if it has no more chapters.
+        let base_audio = match (base, &source) {
+            (Some(base), Some(source)) => Some(mp4::BaseAudio {
+                path: Path::new(&base.handle),
+                source,
+                frames: source
+                    .chapter_starts
+                    .get(kept)
+                    .copied()
+                    .unwrap_or(source.sizes.len() as u64),
+            }),
+            _ => None,
+        };
 
         // Written beside the destination and renamed over it at the end, so
         // a failed or abandoned write leaves an earlier finished m4b intact.
@@ -363,7 +456,7 @@ impl M4bWriter for FfmpegM4bWriter {
             title: spec.title(),
             author: spec.author(),
         };
-        match mp4::write(&scratch, &parts, &chapters, &tags, progress).await {
+        match mp4::write(&scratch, base_audio, &parts, &chapters, &tags, progress).await {
             Ok(MuxControl::Continue) => {}
             Ok(MuxControl::Stop) => {
                 let _ = tokio::fs::remove_file(&scratch).await;
@@ -374,12 +467,20 @@ impl M4bWriter for FfmpegM4bWriter {
                 return Err(err(error.into()));
             }
         }
-        tokio::fs::rename(&scratch, &destination)
-            .await
-            .map_err(io)?;
+        // `mp4::write` has closed the base, which may be `destination`
+        // itself: Windows would refuse to replace it otherwise.
+        match tokio::fs::rename(&scratch, &destination).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                let _ = tokio::fs::remove_file(&scratch).await;
+                return Err(err(FfmpegM4bError::DestinationInUse {
+                    path: destination.to_string_lossy().into_owned(),
+                }));
+            }
+            Err(error) => return Err(io(error)),
+        }
 
-        // The m4b is finished, and nothing finalizes a transcript twice, so
-        // its parts will never be read again. Best-effort.
+        // The m4b is finished, so its parts will not be read again. Best-effort.
         let _ = tokio::fs::remove_dir_all(&parts_dir).await;
         Ok(Some(destination.to_string_lossy().into_owned()))
     }

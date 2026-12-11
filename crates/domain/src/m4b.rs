@@ -71,6 +71,14 @@ pub struct ChapterMark {
 /// assert_eq!((marks[1].start, marks[1].end), (Millis::new(1500), Millis::new(3500)));
 /// assert_eq!(marks[1].title.as_deref(), Some("Chapter 1"));
 ///
+/// // The tail is the spec for audio appended after the first chapters.
+/// let tail = spec.tail(1);
+/// assert_eq!(tail.chapters().len(), 1);
+/// assert_eq!((tail.chapters()[0].start, tail.chapters()[0].end), (Millis::new(0), Millis::new(2000)));
+/// assert_eq!(tail.chapters()[0].idx, ChapterIdx::new(1));
+/// assert_eq!(tail.chapters()[0].title.as_deref(), Some("Chapter 1"));
+/// assert!(spec.tail(5).chapters().is_empty());
+///
 /// // Tags are opt-in: a built spec has none until `with_tags` is called.
 /// assert_eq!(spec.title(), None);
 /// let spec = spec.with_tags("A Tale", "Someone");
@@ -150,6 +158,28 @@ impl M4bSpec {
     #[must_use]
     pub fn author(&self) -> Option<&str> {
         self.author.as_deref()
+    }
+
+    /// The marks from `from` onward, shifted so mark `from` starts at zero:
+    /// the spec for audio appended after the first `from` chapters. Tags are
+    /// kept. Empty when `from >= self.chapters().len()`.
+    #[must_use]
+    pub fn tail(&self, from: usize) -> Self {
+        let chapters = self.chapters.get(from..).unwrap_or_default();
+        let shift = chapters.first().map_or(Millis::ZERO, |mark| mark.start);
+        Self {
+            chapters: chapters
+                .iter()
+                .map(|mark| ChapterMark {
+                    idx: mark.idx,
+                    start: Millis::new(mark.start.get() - shift.get()),
+                    end: Millis::new(mark.end.get() - shift.get()),
+                    title: mark.title.clone(),
+                })
+                .collect(),
+            title: self.title.clone(),
+            author: self.author.clone(),
+        }
     }
 
     /// Returns the computed chapter marks, in order.

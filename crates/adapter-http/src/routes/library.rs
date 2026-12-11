@@ -14,19 +14,22 @@ use axum::{
 use domain::{
     book::{Book, BookSource, Chapter},
     ids::{BookId, ChapterIdx, SeriesId},
+    publication::LibraryLink,
     series::{Membership, Series},
     transcript::Transcript,
 };
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 
-use app::ports::persistence::{BookOverview, PageRequest};
+use app::ports::library::LibraryStanding;
+use app::ports::persistence::PageRequest;
 use app::use_cases::{
     audit::ListTranscriptsForBook,
     library::{
         AddToSeries, AddToSeriesError, CreateSeries, CreateSeriesError, DeleteSeries, GetBook,
-        GetSeries, ListBookOverviews, ListSeries, RenameChapter, RenameChapterError, RenameSeries,
-        RenameSeriesError, Reorder, ReorderError,
+        GetLibraryLink, GetSeries, LinkLibraryWork, LinkLibraryWorkError, ListBookOverviews,
+        ListSeries, ListedBook, RenameChapter, RenameChapterError, RenameSeries, RenameSeriesError,
+        Reorder, ReorderError,
     },
 };
 
@@ -111,8 +114,18 @@ pub struct BookSummaryDto {
     pub words: u64,
     pub speakers_detected: bool,
     pub transcripts: Vec<BookTranscriptDto>,
-    /// The transcript whose audio is in the audiobook library.
+    /// The transcript whose audio is in the audiobook library, only when
+    /// the library itself confirms it.
     pub in_library: Option<String>,
+    /// What the library says about the book's audio: `not_in_library`,
+    /// `in_library`, `missing` (recorded here, but the library reports no
+    /// audio) or `unknown` (recorded here, and the library couldn't be
+    /// asked).
+    pub library: &'static str,
+    /// The transcript recorded as being in the library, for `missing` and
+    /// `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_transcript: Option<String>,
     /// The audiobook library's reference to the work this book was imported
     /// from; its audio is published beside that work. Matches a
     /// `GET /library/ebooks` item's `id`.
@@ -122,7 +135,14 @@ pub struct BookSummaryDto {
     pub links: Links,
 }
 
-fn book_summary_dto(overview: &BookOverview) -> BookSummaryDto {
+fn book_summary_dto(listed: &ListedBook) -> BookSummaryDto {
+    let overview = &listed.overview;
+    let (library, in_library, library_transcript) = match listed.library {
+        LibraryStanding::NotInLibrary => ("not_in_library", None, None),
+        LibraryStanding::InLibrary(t) => ("in_library", Some(t.to_string()), None),
+        LibraryStanding::Missing(t) => ("missing", None, Some(t.to_string())),
+        LibraryStanding::Unknown(t) => ("unknown", None, Some(t.to_string())),
+    };
     let href = format!("/books/{}", overview.id);
     BookSummaryDto {
         id: overview.id.to_string(),
@@ -142,7 +162,9 @@ fn book_summary_dto(overview: &BookOverview) -> BookSummaryDto {
                 m4b_revision: t.m4b_revision,
             })
             .collect(),
-        in_library: overview.in_library.map(|t| t.to_string()),
+        in_library,
+        library,
+        library_transcript,
         library_work: overview.library_work.clone(),
         links: Links(vec![
             Link::get("self", href.clone()),
@@ -196,7 +218,7 @@ pub async fn list_books(
     // body, not axum's plain-text rejection.
     let Query(query) = query.map_err(|e| ApiError::bad_request(e.body_text()))?;
     let request = query.page_request()?;
-    let page = ListBookOverviews::new(state.store.clone())
+    let page = ListBookOverviews::new(state.store.clone(), state.publisher.clone())
         .run(request)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -298,6 +320,74 @@ pub async fn rename_chapter(
         .ok_or_else(|| ApiError::not_found(format!("no such chapter: {index}")))
 }
 
+/// The library work a book is linked to.
+#[derive(Serialize)]
+pub struct LibraryLinkDto {
+    pub work: String,
+    #[serde(rename = "_links")]
+    pub links: Links,
+}
+
+fn library_link_dto(link: &LibraryLink) -> LibraryLinkDto {
+    let book = format!("/books/{}", link.book());
+    LibraryLinkDto {
+        work: link.work().to_owned(),
+        links: Links(vec![
+            Link::get("self", format!("{book}/library-link")),
+            Link::get("up", book),
+        ]),
+    }
+}
+
+/// `GET /books/{id}/library-link` — 404 when the book has no link.
+pub async fn get_library_link(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<LibraryLinkDto>, ApiError> {
+    let id = parse::uuid_id(&id, BookId::from_uuid)?;
+    GetBook::new(state.store.clone())
+        .run(id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("no such book: {id}")))?;
+    GetLibraryLink::new(state.store.clone())
+        .run(id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map(|link| Json(library_link_dto(&link)))
+        .ok_or_else(|| ApiError::not_found(format!("book {id} is not linked to a library work")))
+}
+
+#[derive(Deserialize)]
+pub struct LibraryLinkRequest {
+    pub work: String,
+}
+
+impl From<LinkLibraryWorkError> for ApiError {
+    fn from(e: LinkLibraryWorkError) -> Self {
+        match e {
+            LinkLibraryWorkError::BookNotFound(_) => Self::not_found(e.to_string()),
+            LinkLibraryWorkError::Link(_) => Self::bad_request(e.to_string()),
+            LinkLibraryWorkError::Books(_) | LinkLibraryWorkError::Entries(_) => {
+                Self::internal(e.to_string())
+            }
+        }
+    }
+}
+
+/// `PUT /books/{id}/library-link`
+pub async fn put_library_link(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<LibraryLinkRequest>,
+) -> Result<Json<LibraryLinkDto>, ApiError> {
+    let id = parse::uuid_id(&id, BookId::from_uuid)?;
+    let link = LinkLibraryWork::new(state.store.clone(), state.store.clone())
+        .run(id, &body.work)
+        .await?;
+    Ok(Json(library_link_dto(&link)))
+}
+
 /// A transcript summary, for a book's "which transcripts exist for me"
 /// lookup — deliberately smaller than `routes::audit::TranscriptDto` (no
 /// segments), since this is only ever used to answer "has this book been
@@ -309,6 +399,10 @@ pub struct TranscriptSummaryDto {
     pub engine: String,
     pub revision: u64,
     pub finalized: bool,
+    /// How many leading segments are in the m4b and can no longer change.
+    pub sealed_segments: usize,
+    /// How many chapters of its book the transcript covers.
+    pub chapters: u32,
     #[serde(rename = "_links")]
     pub links: Links,
 }
@@ -320,6 +414,8 @@ fn transcript_summary_dto(transcript: &Transcript) -> TranscriptSummaryDto {
         engine: transcript.engine().as_str().to_owned(),
         revision: transcript.revision(),
         finalized: transcript.is_finalized(),
+        sealed_segments: transcript.sealed_len(),
+        chapters: transcript.next_chapter().get(),
         links: Links(vec![Link::get(
             "transcript",
             format!("/transcripts/{}", transcript.id()),

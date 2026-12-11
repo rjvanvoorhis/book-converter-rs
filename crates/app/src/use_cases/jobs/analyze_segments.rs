@@ -338,8 +338,10 @@ where
             return Err(RunAnalyzeSegmentsError::Finalized(transcript_id));
         }
 
-        let total = u32::try_from(transcript.segments().len())
-            .expect("a book has far fewer than u32::MAX segments");
+        // Sealed segments are in a finished m4b and have no clips to scan.
+        let unsealed = &transcript.segments()[transcript.sealed_len()..];
+        let total =
+            u32::try_from(unsealed.len()).expect("a book has far fewer than u32::MAX segments");
         let Some(started) = self
             .advance_progress(job_id, Progress::new(0, total)?)
             .await?
@@ -349,7 +351,7 @@ where
         *job = started;
 
         let mut flagged = Vec::new();
-        for (index, segment) in transcript.segments().iter().enumerate() {
+        for (index, segment) in unsealed.iter().enumerate() {
             let handle = self
                 .clips
                 .get(segment.render.clip)
@@ -588,6 +590,60 @@ mod tests {
             jobs.get(job_id).await.unwrap().unwrap().state(),
             JobState::Failed { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn run_analyzes_only_unsealed_segments() {
+        let transcripts = InMemoryTranscriptRepository::default();
+        let clips = InMemoryClipStore::default();
+        let processor = FakeAudioProcessor::default();
+        let analyses = InMemoryAnalysisRepository::default();
+        let jobs = InMemoryJobRepository::default();
+
+        // Two chapters, one segment each; the first is sealed, so only the
+        // second has a clip. Touching segment 0's would be `ClipMissing`.
+        let transcript_id = TranscriptId::from_uuid(Uuid::nil());
+        let segment = |index: u32| Segment {
+            id: SegmentId::new(index),
+            chapter: ChapterIdx::new(index),
+            speaker: SpeakerRef::Narrator,
+            text: "Hello, world!".to_owned(),
+            marks: domain::markup::Marks::none(),
+            spoken: None,
+            render: Rendered {
+                voice: VoiceId::parse("en-US-Jenny").unwrap(),
+                utterance: Utterance::plain("Hello, world!"),
+                clip: ClipRef::from_uuid(Uuid::from_u128(u128::from(index) + 1)),
+                duration: Millis::new(1000),
+            },
+        };
+        let mut transcript = Transcript::new(
+            transcript_id,
+            BookId::from_uuid(Uuid::nil()),
+            EngineId::parse("azure-tts").unwrap(),
+            vec![],
+            vec![segment(0), segment(1)],
+        )
+        .unwrap();
+        transcript.seal_through(1).unwrap();
+        transcripts.seed(transcript);
+        clips.seed(ClipRef::from_uuid(Uuid::from_u128(2)), "clip-1".to_owned());
+
+        let job_id = JobId::from_uuid(Uuid::nil());
+        jobs.save(&Job::new(job_id, JobKind::AnalyzeSegments))
+            .await
+            .unwrap();
+
+        let computed = RunAnalyzeSegments::new(&transcripts, &clips, &processor, &analyses, &jobs)
+            .run(job_id, transcript_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(computed.flagged().is_empty());
+        assert_eq!(
+            jobs.get(job_id).await.unwrap().unwrap().state(),
+            &JobState::Succeeded
+        );
     }
 
     #[tokio::test]

@@ -52,15 +52,19 @@ pub enum PublishPreflightError {
     /// The library entry repository failed.
     #[error(transparent)]
     Entries(#[from] LibraryEntryRepositoryError),
+    /// The library couldn't be asked whether it holds the recorded audio.
+    #[error("the audiobook library couldn't be asked what it holds, so nothing was published: {0}")]
+    LibraryUnreachable(#[source] LibraryPublisherError),
 }
 
 /// Gathers live state and runs [`plan_publication`] over it.
-async fn preflight<T, F, B, S, E>(
+async fn preflight<T, F, B, S, E, P>(
     transcripts: &T,
     audio: &F,
     books: &B,
     series: &S,
     entries: &E,
+    publisher: &P,
     params: &PublishParams,
 ) -> Result<PublishPlan, PublishPreflightError>
 where
@@ -69,6 +73,7 @@ where
     B: BookRepository,
     S: SeriesRepository,
     E: LibraryEntryRepository,
+    P: LibraryPublisher,
 {
     let transcript = transcripts
         .get(params.transcript)
@@ -80,7 +85,16 @@ where
         .await?
         .ok_or(PublishPreflightError::BookNotFound(transcript.book()))?;
     let all_series = series.list().await?;
-    let entry = entries.get(book.id()).await?;
+    let entry = match entries.get(book.id()).await? {
+        None => None,
+        Some(e) => match publisher.present(&[e.handle().to_owned()]).await {
+            Ok(answers) if answers.first() == Some(&true) => Some(e),
+            // The library says it has no such audio: the record is stale,
+            // and publishing proceeds as if nothing were there.
+            Ok(_) => None,
+            Err(source) => return Err(PublishPreflightError::LibraryUnreachable(source)),
+        },
+    };
     let link = entries.get_link(book.id()).await?;
     plan_publication(
         params,
@@ -109,30 +123,32 @@ pub enum StartPublishAudiobookError {
 }
 
 /// Preflights, persists, and enqueues a `PublishAudiobook` job.
-pub struct StartPublishAudiobook<T, F, B, S, E, J, Q, I> {
+pub struct StartPublishAudiobook<T, F, B, S, E, P, J, Q, I> {
     transcripts: T,
     audio: F,
     books: B,
     series: S,
     entries: E,
+    publisher: P,
     jobs: J,
     queue: Q,
     ids: I,
 }
 
-impl<T, F, B, S, E, J, Q, I> StartPublishAudiobook<T, F, B, S, E, J, Q, I>
+impl<T, F, B, S, E, P, J, Q, I> StartPublishAudiobook<T, F, B, S, E, P, J, Q, I>
 where
     T: TranscriptRepository,
     F: FinalizedAudioRepository,
     B: BookRepository,
     S: SeriesRepository,
     E: LibraryEntryRepository,
+    P: LibraryPublisher,
     J: JobRepository,
     Q: JobQueue,
     I: IdGenerator,
 {
-    /// Creates the use case over its repositories, `jobs`, `queue`, and
-    /// `ids`.
+    /// Creates the use case over its repositories, `publisher` (asked what
+    /// the library holds), `jobs`, `queue`, and `ids`.
     #[allow(clippy::too_many_arguments)]
     pub const fn new(
         transcripts: T,
@@ -140,6 +156,7 @@ where
         books: B,
         series: S,
         entries: E,
+        publisher: P,
         jobs: J,
         queue: Q,
         ids: I,
@@ -150,14 +167,16 @@ where
             books,
             series,
             entries,
+            publisher,
             jobs,
             queue,
             ids,
         }
     }
 
-    /// Preflights `params` against live state *before* persisting anything,
-    /// then mints a [`JobId`], persists a queued [`Job`] of kind
+    /// Preflights `params` against live state *before* persisting anything
+    /// (a recorded entry is checked with the library; one it can't be asked
+    /// about refuses the request), then mints a [`JobId`], persists a queued [`Job`] of kind
     /// [`JobKind::PublishAudiobook`], and enqueues `params` for the worker.
     ///
     /// # Errors
@@ -178,7 +197,7 @@ where
     /// use app::ports::jobs::JobRepository;
     /// use app::ports::system::IdGenerator;
     /// use app::testing::{
-    ///     InMemoryBookRepository, InMemoryFinalizedAudioRepository, InMemoryJobQueue,
+    ///     FakeLibraryPublisher, InMemoryBookRepository, InMemoryFinalizedAudioRepository, InMemoryJobQueue,
     ///     InMemoryJobRepository, InMemoryLibraryEntryRepository, InMemorySeriesRepository,
     ///     InMemoryTranscriptRepository, SequentialIds,
     /// };
@@ -191,6 +210,7 @@ where
     /// let books = InMemoryBookRepository::default();
     /// let series = InMemorySeriesRepository::default();
     /// let entries = InMemoryLibraryEntryRepository::default();
+    /// let publisher = FakeLibraryPublisher::default();
     /// let jobs = InMemoryJobRepository::default();
     /// let queue = InMemoryJobQueue::default();
     /// let ids = SequentialIds::default();
@@ -217,7 +237,7 @@ where
     /// transcripts.seed(transcript);
     ///
     /// let params = PublishParams { transcript: transcript_id, series: None, replace: false };
-    /// let job_id = StartPublishAudiobook::new(&transcripts, &audio, &books, &series, &entries, &jobs, &queue, &ids)
+    /// let job_id = StartPublishAudiobook::new(&transcripts, &audio, &books, &series, &entries, &publisher, &jobs, &queue, &ids)
     ///     .run(params.clone())
     ///     .await?;
     ///
@@ -235,6 +255,7 @@ where
             &self.books,
             &self.series,
             &self.entries,
+            &self.publisher,
             &params,
         )
         .await?;
@@ -339,6 +360,11 @@ where
     /// never leaves the database pointing at a missing file, and audio that
     /// can't be rebuilt is never deleted before it has a local copy. The
     /// transcript's `FinalizedAudio` itself never changes.
+    ///
+    /// A recorded entry of another transcript that the library no longer
+    /// holds is ignored: `plan.replaces()` is then `None`, so nothing is
+    /// retrieved or removed, and saving the new entry overwrites the stale
+    /// row (entries are keyed by book).
     ///
     /// Returns `Ok(None)` if the job was cancelled, leaving its state as
     /// `CancelJob` set it.
@@ -466,6 +492,7 @@ where
             &self.books,
             &self.series,
             &self.entries,
+            &self.publisher,
             params,
         )
         .await?;
@@ -479,6 +506,7 @@ where
 
         let local = plan.audio().path().to_owned();
 
+        let previous_handle = plan.replaces().map(|p| p.handle().to_owned());
         if let Some(previous) = plan.replaces() {
             // Bring the previous transcript's audio home before its library
             // copy goes: it can't be rebuilt.
@@ -527,6 +555,10 @@ where
             // disk, not a reason to fail a job whose library copy is
             // recorded.
             let _ = self.publisher.discard(&local).await;
+        }
+        if let Some(previous_handle) = previous_handle {
+            // Best-effort: a stale library record is cosmetic.
+            let _ = self.publisher.moved(&previous_handle, &handle).await;
         }
         Ok(Some(entry))
     }
@@ -744,6 +776,7 @@ mod tests {
             &w.books,
             &w.series,
             &w.entries,
+            &w.publisher,
             &jobs,
             &queue,
             &w.ids,
@@ -779,6 +812,7 @@ mod tests {
             &w.books,
             &w.series,
             &w.entries,
+            &w.publisher,
             &jobs,
             &queue,
             &w.ids,
@@ -796,6 +830,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_confirmed_entry_still_refuses() {
+        let w = world(Some("local.m4b")).await;
+        w.entries
+            .seed(LibraryEntry::new(w.book_id, w.transcript_id, "library://Author/Title").unwrap());
+        let jobs = InMemoryJobRepository::default();
+        let queue = InMemoryJobQueue::default();
+
+        let err = start(&w, &jobs, &queue).await.unwrap_err();
+
+        assert!(matches!(
+            err,
+            StartPublishAudiobookError::Preflight(PublishPreflightError::Plan(ref p))
+                if p == &[PublishProblem::AlreadyInLibrary]
+        ));
+        assert_eq!(
+            w.publisher.presence_checks(),
+            vec![vec!["library://Author/Title".to_owned()]]
+        );
+    }
+
+    async fn start(
+        w: &World,
+        jobs: &InMemoryJobRepository,
+        queue: &InMemoryJobQueue,
+    ) -> Result<JobId, StartPublishAudiobookError> {
+        StartPublishAudiobook::new(
+            &w.transcripts,
+            &w.audio,
+            &w.books,
+            &w.series,
+            &w.entries,
+            &w.publisher,
+            jobs,
+            queue,
+            &w.ids,
+        )
+        .run(params(w, None))
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_stale_entry_does_not_block_publishing() {
+        let w = world(Some("local.m4b")).await;
+        let handle = "/elsewhere/Title.m4b";
+        w.entries
+            .seed(LibraryEntry::new(w.book_id, w.transcript_id, handle).unwrap());
+        w.publisher.mark_absent(handle);
+        let jobs = InMemoryJobRepository::default();
+        let queue = InMemoryJobQueue::default();
+
+        start(&w, &jobs, &queue).await.unwrap();
+        let entry = runner(&w)
+            .run(w.job_id, params(&w, None))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(w.publisher.uploaded().len(), 1);
+        assert_eq!(entry.handle(), "library://Author/Title");
+        assert_eq!(w.entries.get(w.book_id).await.unwrap(), Some(entry));
+    }
+
+    #[tokio::test]
+    async fn a_stale_entry_of_another_transcript_needs_no_replace() {
+        let w = world(Some("b.m4b")).await;
+        let handle = "library://Author/Title";
+        seed_in_library(&w, "a.m4b", handle);
+        w.publisher.mark_absent(handle);
+        let jobs = InMemoryJobRepository::default();
+        let queue = InMemoryJobQueue::default();
+
+        start(&w, &jobs, &queue).await.unwrap();
+        let entry = runner(&w)
+            .run(w.job_id, params(&w, None))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(entry.holds(w.transcript_id));
+        assert!(w.publisher.retrieved().is_empty());
+        assert!(w.publisher.removed().is_empty());
+        assert!(w.publisher.moved_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_library_refuses_at_start() {
+        let w = world(Some("local.m4b")).await;
+        w.entries
+            .seed(LibraryEntry::new(w.book_id, w.transcript_id, "library://Author/Title").unwrap());
+        w.publisher.fail_presence();
+        let jobs = InMemoryJobRepository::default();
+        let queue = InMemoryJobQueue::default();
+
+        let err = start(&w, &jobs, &queue).await.unwrap_err();
+
+        assert!(matches!(
+            err,
+            StartPublishAudiobookError::Preflight(PublishPreflightError::LibraryUnreachable(_))
+        ));
+        assert!(jobs.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn another_transcript_in_the_library_needs_replace() {
         let w = world(Some("b.m4b")).await;
         let a = seed_in_library(&w, "a.m4b", "library://Author/Title");
@@ -808,6 +945,7 @@ mod tests {
             &w.books,
             &w.series,
             &w.entries,
+            &w.publisher,
             &jobs,
             &queue,
             &w.ids,
@@ -843,6 +981,10 @@ mod tests {
         assert!(entry.holds(w.transcript_id));
         assert_eq!(w.entries.get(w.book_id).await.unwrap(), Some(entry));
         assert_eq!(w.publisher.discarded(), vec!["b.m4b".to_owned()]);
+        assert_eq!(
+            w.publisher.moved_calls(),
+            vec![(handle.to_owned(), "library://Author/Title".to_owned())]
+        );
         assert_eq!(job_state(&w).await, JobState::Succeeded);
     }
 

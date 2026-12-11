@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{delete, get, patch, post, put, ApiError, Collection, Link};
+use super::{delete, get, get_optional, patch, post, put, ApiError, Collection, Link};
 
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
@@ -56,8 +56,16 @@ pub struct BookSummary {
     pub words: usize,
     pub speakers_detected: bool,
     pub transcripts: Vec<BookTranscript>,
-    /// The transcript whose audio is in the audiobook library.
+    /// The transcript whose audio is in the audiobook library, only when
+    /// the library itself confirms it.
     pub in_library: Option<String>,
+    /// What the library says: `not_in_library`, `in_library`, `missing` or
+    /// `unknown`. Empty from a backend older than this field.
+    #[serde(default)]
+    pub library: String,
+    /// The transcript recorded as in the library, for `missing`/`unknown`.
+    #[serde(default)]
+    pub library_transcript: Option<String>,
     /// The audiobook library work this book was imported from (a
     /// `LibraryEbook::id`); its audio is published beside that work.
     #[serde(default)]
@@ -79,18 +87,26 @@ pub enum BookStage {
     StaleM4b,
     /// A transcript has a current m4b.
     Finalized,
-    /// The book's audio is in the audiobook library.
+    /// Recorded as in the audiobook library, but the library reports no
+    /// audio there.
+    MissingFromLibrary,
+    /// Recorded as in the audiobook library, and the library couldn't be
+    /// asked.
+    LibraryUnknown,
+    /// The audiobook library confirms the book's audio.
     InLibrary,
 }
 
 impl BookStage {
     /// Every stage, in pipeline order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Extracted,
         Self::SpeakersFound,
         Self::Generated,
         Self::StaleM4b,
         Self::Finalized,
+        Self::MissingFromLibrary,
+        Self::LibraryUnknown,
         Self::InLibrary,
     ];
 
@@ -103,6 +119,8 @@ impl BookStage {
             Self::Generated => "generated",
             Self::StaleM4b => "stale",
             Self::Finalized => "finalized",
+            Self::MissingFromLibrary => "missing",
+            Self::LibraryUnknown => "library-unknown",
             Self::InLibrary => "library",
         }
     }
@@ -114,6 +132,10 @@ impl BookSummary {
     pub fn stage(&self) -> BookStage {
         if self.in_library.is_some() {
             BookStage::InLibrary
+        } else if self.library == "unknown" {
+            BookStage::LibraryUnknown
+        } else if self.library == "missing" {
+            BookStage::MissingFromLibrary
         } else if self.transcripts.iter().any(BookTranscript::has_current_m4b) {
             BookStage::Finalized
         } else if self.transcripts.iter().any(|t| t.m4b_revision.is_some()) {
@@ -167,6 +189,36 @@ pub async fn list_chapter_titles(book: &str) -> Result<Vec<ChapterTitle>, ApiErr
     get::<Collection<ChapterTitle>>(&format!("/books/{book}/chapters"))
         .await
         .map(|c| c.data)
+}
+
+/// A book's link to the audiobook library work it is the same work as.
+#[derive(Debug, Clone, Deserialize)]
+struct LibraryLink {
+    work: String,
+}
+
+#[derive(Serialize)]
+struct LibraryLinkRequest<'a> {
+    work: &'a str,
+}
+
+/// The library work `book` is linked to (a `LibraryEbook::id`), or `None`
+/// when it has no link.
+pub async fn get_library_link(book: &str) -> Result<Option<String>, ApiError> {
+    get_optional::<LibraryLink>(&format!("/books/{book}/library-link"))
+        .await
+        .map(|link| link.map(|l| l.work))
+}
+
+/// Links `book` to the library work `work`, replacing any earlier link;
+/// returns the saved work id.
+pub async fn set_library_link(book: &str, work: &str) -> Result<String, ApiError> {
+    put::<_, LibraryLink>(
+        &format!("/books/{book}/library-link"),
+        &LibraryLinkRequest { work },
+    )
+    .await
+    .map(|l| l.work)
 }
 
 #[derive(Serialize)]

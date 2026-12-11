@@ -41,6 +41,8 @@ pub struct InMemoryJobQueue {
     generate_sample: Mutex<BTreeMap<JobId, (EngineId, VoiceId)>>,
     regenerate_segments: Mutex<BTreeMap<JobId, RegenerateParams>>,
     publish_audiobook: Mutex<BTreeMap<JobId, PublishParams>>,
+    update_book: Mutex<BTreeMap<JobId, (BookId, ExtractionSource, bool)>>,
+    extend_transcript: Mutex<BTreeMap<JobId, TranscriptId>>,
 }
 
 impl InMemoryJobQueue {
@@ -152,6 +154,32 @@ impl JobQueue for InMemoryJobQueue {
             .lock()
             .expect("queue mutex poisoned")
             .insert(job, params);
+        Ok(())
+    }
+
+    async fn enqueue_update_book(
+        &self,
+        job: JobId,
+        book: BookId,
+        source: ExtractionSource,
+        dry_run: bool,
+    ) -> Result<(), JobQueueError> {
+        self.update_book
+            .lock()
+            .expect("queue mutex poisoned")
+            .insert(job, (book, source, dry_run));
+        Ok(())
+    }
+
+    async fn enqueue_extend_transcript(
+        &self,
+        job: JobId,
+        transcript: TranscriptId,
+    ) -> Result<(), JobQueueError> {
+        self.extend_transcript
+            .lock()
+            .expect("queue mutex poisoned")
+            .insert(job, transcript);
         Ok(())
     }
 

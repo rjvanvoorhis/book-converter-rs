@@ -2,7 +2,9 @@
 //! sequence of spoken segments for one book, produced by one TTS engine.
 
 use crate::{
+    casting::UncastPolicy,
     duration::Millis,
+    generation::{GenerateParams, Narration},
     ids::{
         BookId, ChapterIdx, ClipRef, DictId, EngineId, SegmentId, SpeakerId, TranscriptId, VoiceId,
     },
@@ -95,7 +97,7 @@ impl Segment {
     }
 }
 
-/// Errors returned by [`Transcript::new`] and [`Transcript::replace_render`].
+/// Errors returned by [`Transcript`]'s constructors and mutators.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TranscriptError {
     /// `segments` was empty; a transcript needs at least one segment.
@@ -113,9 +115,31 @@ pub enum TranscriptError {
     /// No segment has the given id.
     #[error("no such segment: {0}")]
     UnknownSegment(SegmentId),
-    /// The transcript has been finalized, so its audio can no longer change.
-    #[error("the transcript has been finalized and can no longer be edited")]
-    Finalized,
+    /// The segment's audio is already sealed into the m4b and can't change.
+    #[error("segment {0} is already in the finished audiobook and can no longer be edited")]
+    Sealed(SegmentId),
+    /// `seal_through`'s count is past the end of the transcript.
+    #[error("cannot seal {count} segments of a {len}-segment transcript")]
+    SealOutOfRange {
+        /// The requested count.
+        count: usize,
+        /// The transcript's segment count.
+        len: usize,
+    },
+    /// `seal_through`'s count is below the current sealed count.
+    #[error("cannot unseal: {sealed} segments are sealed, {requested} requested")]
+    CannotUnseal {
+        /// How many segments are sealed now.
+        sealed: usize,
+        /// The requested count.
+        requested: usize,
+    },
+    /// `seal_through`'s count would split a chapter.
+    #[error("sealing {0} segments would split a chapter")]
+    SealMidChapter(usize),
+    /// `truncate_from_chapter` would remove every segment.
+    #[error("truncating would leave the transcript empty")]
+    WouldBeEmpty,
     /// A segment's spoken-text override is empty or blank.
     #[error("segment {0}: spoken text must not be empty")]
     EmptySpoken(SegmentId),
@@ -149,6 +173,91 @@ impl TimelineEntry<'_> {
     #[must_use]
     pub fn end(&self) -> Millis {
         self.start + self.segment.render.duration
+    }
+}
+
+/// The voice settings a transcript was generated with, so anything added to
+/// it later sounds the same.
+///
+/// A transcript saved before voicing was recorded has none; it is inferred
+/// from its segments (see [`Transcript::voicing`]).
+///
+/// # Examples
+///
+/// ```
+/// use domain::casting::UncastPolicy;
+/// use domain::duration::Millis;
+/// use domain::generation::Narration;
+/// use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, SpeakerId, TranscriptId, VoiceId};
+/// use domain::markup::Marks;
+/// use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript, Voicing};
+/// use domain::utterances::Utterance;
+/// use uuid::Uuid;
+///
+/// let voice = VoiceId::parse("en-US-Jenny")?;
+/// let segment = |speaker| Segment {
+///     id: SegmentId::new(0),
+///     chapter: ChapterIdx::new(0),
+///     speaker,
+///     text: "Hello.".to_owned(),
+///     marks: Marks::none(),
+///     spoken: None,
+///     render: Rendered {
+///         voice: VoiceId::parse("en-US-Jenny").unwrap(),
+///         utterance: Utterance::plain("Hello."),
+///         clip: ClipRef::from_uuid(Uuid::nil()),
+///         duration: Millis::new(1000),
+///     },
+/// };
+/// let make = |speaker| {
+///     Transcript::new(
+///         TranscriptId::from_uuid(Uuid::nil()),
+///         BookId::from_uuid(Uuid::nil()),
+///         EngineId::parse("azure-tts").unwrap(),
+///         vec![],
+///         vec![segment(speaker)],
+///     )
+/// };
+///
+/// // A recorded voicing comes back as it was.
+/// let recorded = Voicing {
+///     narrator: voice.clone(),
+///     narration: Narration::Cast { uncast: UncastPolicy::Reject },
+/// };
+/// let transcript = make(SpeakerRef::Narrator)?.with_voicing(recorded.clone());
+/// assert_eq!(transcript.voicing(), recorded);
+/// let params = transcript.generate_params();
+/// assert_eq!(params.narrator, voice);
+/// assert_eq!(params.narration, recorded.narration);
+///
+/// // Without one, it is inferred from the segments.
+/// let inferred = make(SpeakerRef::Narrator)?;
+/// assert_eq!(inferred.voicing(), Voicing::narrator_only(voice.clone()));
+///
+/// let cast = make(SpeakerRef::Character(SpeakerId::from_uuid(Uuid::nil())))?;
+/// assert_eq!(
+///     cast.voicing().narration,
+///     Narration::Cast { uncast: UncastPolicy::UseNarrator }
+/// );
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Voicing {
+    /// The narrator's voice.
+    pub narrator: VoiceId,
+    /// How non-narrator speakers were voiced (the *effective* narration,
+    /// after `plan_generation`'s narrator-only fallback).
+    pub narration: Narration,
+}
+
+impl Voicing {
+    /// Narrator-only voicing with `narrator`.
+    #[must_use]
+    pub const fn narrator_only(narrator: VoiceId) -> Self {
+        Self {
+            narrator,
+            narration: Narration::NarratorOnly,
+        }
     }
 }
 
@@ -246,7 +355,9 @@ pub struct Transcript {
     dicts: Vec<DictId>,
     segments: Vec<Segment>,
     revision: u64,
-    finalized: bool,
+    /// The first `sealed` segments are in the finished m4b and have no clips.
+    sealed: usize,
+    voicing: Option<Voicing>,
 }
 
 impl Transcript {
@@ -275,16 +386,38 @@ impl Transcript {
             return Err(TranscriptError::Empty);
         }
 
-        let mut prev_chapter = segments[0].chapter;
+        Self::check_segments(&segments, 0, None)?;
+
+        Ok(Self {
+            id,
+            book,
+            engine,
+            dicts,
+            segments,
+            revision: 0,
+            sealed: 0,
+            voicing: None,
+        })
+    }
+
+    /// Validates `segments` as the run starting at position `offset`, after a
+    /// segment in chapter `prev` (if any).
+    fn check_segments(
+        segments: &[Segment],
+        offset: usize,
+        prev: Option<ChapterIdx>,
+    ) -> Result<(), TranscriptError> {
+        let mut prev_chapter = prev.or_else(|| segments.first().map(|s| s.chapter));
         for (idx, segment) in segments.iter().enumerate() {
-            if usize::try_from(segment.id.get()).ok() != Some(idx) {
+            let position = offset + idx;
+            if usize::try_from(segment.id.get()).ok() != Some(position) {
                 return Err(TranscriptError::IdMismatch {
-                    index: idx,
+                    index: position,
                     found: segment.id,
                 });
             }
 
-            if segment.chapter < prev_chapter {
+            if prev_chapter.is_some_and(|p| segment.chapter < p) {
                 return Err(TranscriptError::ChapterOrder(segment.id));
             }
 
@@ -306,18 +439,9 @@ impl Transcript {
             {
                 return Err(TranscriptError::EmptySpoken(segment.id));
             }
-            prev_chapter = segment.chapter;
+            prev_chapter = Some(segment.chapter);
         }
-
-        Ok(Self {
-            id,
-            book,
-            engine,
-            dicts,
-            segments,
-            revision: 0,
-            finalized: false,
-        })
+        Ok(())
     }
 
     /// Reconstructs a previously-persisted transcript, with an explicit
@@ -419,18 +543,109 @@ impl Transcript {
         self.revision
     }
 
-    /// Whether the transcript has been finalized: its m4b is the finished
-    /// product and its per-segment clips have been (or are being) released,
-    /// so its audio can no longer be edited. Its text stays readable.
+    /// Records the voice settings this transcript was generated with.
     #[must_use]
-    pub const fn is_finalized(&self) -> bool {
-        self.finalized
+    pub fn with_voicing(mut self, voicing: Voicing) -> Self {
+        self.voicing = Some(voicing);
+        self
     }
 
-    /// Marks the transcript finalized, after which
-    /// [`Self::replace_render`] refuses every edit. There is no way back:
-    /// finalizing releases the clips an edit would need. Marking an
-    /// already-finalized transcript again changes nothing.
+    /// The voicing that was recorded, if any; for a repository adapter.
+    /// Everything else wants [`Self::voicing`].
+    #[must_use]
+    pub const fn recorded_voicing(&self) -> Option<&Voicing> {
+        self.voicing.as_ref()
+    }
+
+    /// The voice settings to use for anything added to this transcript: the
+    /// recorded ones, else inferred (for a transcript saved before voicing
+    /// was recorded). The narrator is the voice of the first segment spoken
+    /// by the narrator, else segment 0's voice. The narration is
+    /// `NarratorOnly` if every segment is the narrator's, else `Cast` with
+    /// `UncastPolicy::UseNarrator`, the one choice that can't fail a later
+    /// extension.
+    #[must_use]
+    pub fn voicing(&self) -> Voicing {
+        if let Some(voicing) = &self.voicing {
+            return voicing.clone();
+        }
+        let narrator = self
+            .segments
+            .iter()
+            .find(|s| s.speaker == SpeakerRef::Narrator)
+            .unwrap_or(&self.segments[0])
+            .render
+            .voice
+            .clone();
+        let narration = if self
+            .segments
+            .iter()
+            .all(|s| s.speaker == SpeakerRef::Narrator)
+        {
+            Narration::NarratorOnly
+        } else {
+            Narration::Cast {
+                uncast: UncastPolicy::UseNarrator,
+            }
+        };
+        Voicing {
+            narrator,
+            narration,
+        }
+    }
+
+    /// The parameters that would generate this transcript again, from its
+    /// book, engine, dicts and [`Self::voicing`].
+    #[must_use]
+    pub fn generate_params(&self) -> GenerateParams {
+        let voicing = self.voicing();
+        GenerateParams {
+            book: self.book,
+            engine: self.engine.clone(),
+            narrator: voicing.narrator,
+            dicts: self.dicts.clone(),
+            narration: voicing.narration,
+        }
+    }
+
+    /// How many leading segments are sealed: in the finished m4b, with no
+    /// clips, so their audio can no longer be edited.
+    #[must_use]
+    pub const fn sealed_len(&self) -> usize {
+        self.sealed
+    }
+
+    /// Whether every segment is sealed: the m4b is the finished product and
+    /// the transcript's clips have been released. Its text stays readable.
+    #[must_use]
+    pub fn is_finalized(&self) -> bool {
+        self.sealed == self.segments.len()
+    }
+
+    /// Whether segment `id` is sealed.
+    #[must_use]
+    pub fn is_sealed(&self, id: SegmentId) -> bool {
+        usize::try_from(id.get()).is_ok_and(|i| i < self.sealed)
+    }
+
+    /// How many chapter runs the sealed segments cover.
+    #[must_use]
+    pub fn sealed_chapters(&self) -> usize {
+        (0..self.sealed)
+            .filter(|&i| i == 0 || self.segments[i].chapter != self.segments[i - 1].chapter)
+            .count()
+    }
+
+    /// The chapter after the last segment's: where new audio would start.
+    #[must_use]
+    pub fn next_chapter(&self) -> ChapterIdx {
+        let last = self.segments[self.segments.len() - 1].chapter;
+        ChapterIdx::new(last.get() + 1)
+    }
+
+    /// Seals every segment, after which [`Self::replace_render`] refuses
+    /// every edit. There is no way back: finalizing releases the clips an
+    /// edit would need. Never bumps the revision (sealing changes no audio).
     ///
     /// # Examples
     ///
@@ -470,13 +685,270 @@ impl Transcript {
     ///
     /// // Its audio can no longer change, and nothing about it moves.
     /// let err = transcript.replace_render(SegmentId::new(0), render(2000), None);
-    /// assert_eq!(err, Err(TranscriptError::Finalized));
+    /// assert_eq!(err, Err(TranscriptError::Sealed(SegmentId::new(0))));
     /// assert_eq!(transcript.total_duration(), Millis::new(1000));
     /// assert_eq!(transcript.revision(), 0);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn mark_finalized(&mut self) {
-        self.finalized = true;
+        self.sealed = self.segments.len();
+    }
+
+    /// Seals the first `count` segments. Never bumps the revision.
+    ///
+    /// # Errors
+    /// - [`TranscriptError::SealOutOfRange`] if `count` is past the end.
+    /// - [`TranscriptError::CannotUnseal`] if `count` is below the current
+    ///   sealed count.
+    /// - [`TranscriptError::SealMidChapter`] if `count` would split a chapter.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::duration::Millis;
+    /// use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
+    /// use domain::markup::Marks;
+    /// use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript, TranscriptError};
+    /// use domain::utterances::Utterance;
+    /// use uuid::Uuid;
+    ///
+    /// let render = || Rendered {
+    ///     voice: VoiceId::parse("en-US-Jenny").unwrap(),
+    ///     utterance: Utterance::plain("Hi."),
+    ///     clip: ClipRef::from_uuid(Uuid::nil()),
+    ///     duration: Millis::new(1000),
+    /// };
+    /// // Chapters: 0, 0, 1, 2.
+    /// let segments: Vec<Segment> = [0, 0, 1, 2]
+    ///     .iter()
+    ///     .enumerate()
+    ///     .map(|(i, &chapter)| Segment {
+    ///         id: SegmentId::new(u32::try_from(i).unwrap()),
+    ///         chapter: ChapterIdx::new(chapter),
+    ///         speaker: SpeakerRef::Narrator,
+    ///         text: "Hi.".to_owned(),
+    ///         marks: Marks::none(),
+    ///         spoken: None,
+    ///         render: render(),
+    ///     })
+    ///     .collect();
+    /// let make = |segments: Vec<Segment>| {
+    ///     Transcript::new(
+    ///         TranscriptId::from_uuid(Uuid::nil()),
+    ///         BookId::from_uuid(Uuid::nil()),
+    ///         EngineId::parse("azure-tts").unwrap(),
+    ///         vec![],
+    ///         segments,
+    ///     )
+    /// };
+    /// let mut transcript = make(segments.clone())?;
+    ///
+    /// // A chapter boundary is fine.
+    /// transcript.seal_through(2)?;
+    /// assert_eq!(transcript.sealed_len(), 2);
+    /// assert_eq!(transcript.sealed_chapters(), 1);
+    /// assert!(!transcript.is_finalized());
+    ///
+    /// // Sealed segments refuse edits; unsealed ones still take them.
+    /// assert_eq!(
+    ///     transcript.replace_render(SegmentId::new(1), render(), None),
+    ///     Err(TranscriptError::Sealed(SegmentId::new(1)))
+    /// );
+    /// transcript.replace_render(SegmentId::new(2), render(), None)?;
+    ///
+    /// // Never backwards, never past the end.
+    /// assert_eq!(
+    ///     transcript.seal_through(1),
+    ///     Err(TranscriptError::CannotUnseal { sealed: 2, requested: 1 })
+    /// );
+    /// assert_eq!(
+    ///     transcript.seal_through(5),
+    ///     Err(TranscriptError::SealOutOfRange { count: 5, len: 4 })
+    /// );
+    ///
+    /// // Never mid-chapter.
+    /// let mut fresh = make(segments)?;
+    /// assert_eq!(fresh.seal_through(1), Err(TranscriptError::SealMidChapter(1)));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn seal_through(&mut self, count: usize) -> Result<(), TranscriptError> {
+        let len = self.segments.len();
+        if count > len {
+            return Err(TranscriptError::SealOutOfRange { count, len });
+        }
+        if count < self.sealed {
+            return Err(TranscriptError::CannotUnseal {
+                sealed: self.sealed,
+                requested: count,
+            });
+        }
+        if count > 0
+            && count < len
+            && self.segments[count].chapter == self.segments[count - 1].chapter
+        {
+            return Err(TranscriptError::SealMidChapter(count));
+        }
+        self.sealed = count;
+        Ok(())
+    }
+
+    /// Removes every segment from the first one in chapter `chapter` or
+    /// later, and returns them. Clamps the sealed count and bumps the
+    /// revision. If nothing is in or after `chapter` it returns an empty vec
+    /// and changes nothing.
+    ///
+    /// # Errors
+    /// [`TranscriptError::WouldBeEmpty`] if that would remove every segment;
+    /// `self` is unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::duration::Millis;
+    /// use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
+    /// use domain::markup::Marks;
+    /// use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript, TranscriptError};
+    /// use domain::utterances::Utterance;
+    /// use uuid::Uuid;
+    ///
+    /// let segments = (0..3u32)
+    ///     .map(|i| Segment {
+    ///         id: SegmentId::new(i),
+    ///         chapter: ChapterIdx::new(i),
+    ///         speaker: SpeakerRef::Narrator,
+    ///         text: "Hi.".to_owned(),
+    ///         marks: Marks::none(),
+    ///         spoken: None,
+    ///         render: Rendered {
+    ///             voice: VoiceId::parse("en-US-Jenny").unwrap(),
+    ///             utterance: Utterance::plain("Hi."),
+    ///             clip: ClipRef::from_uuid(Uuid::nil()),
+    ///             duration: Millis::new(1000),
+    ///         },
+    ///     })
+    ///     .collect();
+    /// let mut transcript = Transcript::new(
+    ///     TranscriptId::from_uuid(Uuid::nil()),
+    ///     BookId::from_uuid(Uuid::nil()),
+    ///     EngineId::parse("azure-tts")?,
+    ///     vec![],
+    ///     segments,
+    /// )?;
+    /// transcript.mark_finalized();
+    ///
+    /// let removed = transcript.truncate_from_chapter(ChapterIdx::new(1))?;
+    /// assert_eq!(removed.len(), 2);
+    /// assert_eq!(transcript.segments().len(), 1);
+    /// assert_eq!(transcript.sealed_len(), 1);
+    /// assert_eq!(transcript.revision(), 1);
+    ///
+    /// // Past the end: nothing happens.
+    /// assert!(transcript.truncate_from_chapter(ChapterIdx::new(9))?.is_empty());
+    /// assert_eq!(transcript.revision(), 1);
+    ///
+    /// // Never everything.
+    /// assert_eq!(
+    ///     transcript.truncate_from_chapter(ChapterIdx::new(0)),
+    ///     Err(TranscriptError::WouldBeEmpty)
+    /// );
+    /// assert_eq!(transcript.segments().len(), 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn truncate_from_chapter(
+        &mut self,
+        chapter: ChapterIdx,
+    ) -> Result<Vec<Segment>, TranscriptError> {
+        let Some(index) = self.segments.iter().position(|s| s.chapter >= chapter) else {
+            return Ok(Vec::new());
+        };
+        if index == 0 {
+            return Err(TranscriptError::WouldBeEmpty);
+        }
+        let removed = self.segments.split_off(index);
+        self.sealed = self.sealed.min(self.segments.len());
+        self.revision += 1;
+        Ok(removed)
+    }
+
+    /// Appends `segments` after the last one, bumping the revision. The
+    /// sealed count is unchanged. Appending never continues a chapter, which
+    /// keeps the sealed boundary on a chapter boundary.
+    ///
+    /// # Errors
+    /// Everything is validated before anything changes.
+    /// - [`TranscriptError::Empty`] if `segments` is empty.
+    /// - [`TranscriptError::IdMismatch`] if an id isn't its position in the
+    ///   whole transcript.
+    /// - [`TranscriptError::ChapterOrder`] if a chapter goes backwards, or
+    ///   the first appended segment's chapter isn't strictly after the
+    ///   current last one's.
+    /// - [`TranscriptError::ZeroDuration`], [`TranscriptError::Markup`],
+    ///   [`TranscriptError::EmptySpoken`] as for [`Self::new`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::duration::Millis;
+    /// use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
+    /// use domain::markup::Marks;
+    /// use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript, TranscriptError};
+    /// use domain::utterances::Utterance;
+    /// use uuid::Uuid;
+    ///
+    /// let segment = |id: u32, chapter: u32| Segment {
+    ///     id: SegmentId::new(id),
+    ///     chapter: ChapterIdx::new(chapter),
+    ///     speaker: SpeakerRef::Narrator,
+    ///     text: "Hi.".to_owned(),
+    ///     marks: Marks::none(),
+    ///     spoken: None,
+    ///     render: Rendered {
+    ///         voice: VoiceId::parse("en-US-Jenny").unwrap(),
+    ///         utterance: Utterance::plain("Hi."),
+    ///         clip: ClipRef::from_uuid(Uuid::nil()),
+    ///         duration: Millis::new(1000),
+    ///     },
+    /// };
+    /// let mut transcript = Transcript::new(
+    ///     TranscriptId::from_uuid(Uuid::nil()),
+    ///     BookId::from_uuid(Uuid::nil()),
+    ///     EngineId::parse("azure-tts")?,
+    ///     vec![],
+    ///     vec![segment(0, 0)],
+    /// )?;
+    /// transcript.mark_finalized();
+    ///
+    /// transcript.append(vec![segment(1, 1), segment(2, 1)])?;
+    /// assert_eq!(transcript.segments().len(), 3);
+    /// assert_eq!(transcript.revision(), 1);
+    /// assert_eq!(transcript.sealed_len(), 1);
+    /// assert!(!transcript.is_finalized());
+    ///
+    /// // It can't continue the last chapter.
+    /// assert_eq!(
+    ///     transcript.append(vec![segment(3, 1)]),
+    ///     Err(TranscriptError::ChapterOrder(SegmentId::new(3)))
+    /// );
+    /// // Ids must follow on.
+    /// assert!(matches!(
+    ///     transcript.append(vec![segment(7, 2)]),
+    ///     Err(TranscriptError::IdMismatch { index: 3, .. })
+    /// ));
+    /// assert_eq!(transcript.segments().len(), 3);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn append(&mut self, segments: Vec<Segment>) -> Result<(), TranscriptError> {
+        let Some(first) = segments.first() else {
+            return Err(TranscriptError::Empty);
+        };
+        let last_chapter = self.segments[self.segments.len() - 1].chapter;
+        Self::check_segments(&segments, self.segments.len(), Some(last_chapter))?;
+        if first.chapter <= last_chapter {
+            return Err(TranscriptError::ChapterOrder(first.id));
+        }
+        self.segments.extend(segments);
+        self.revision += 1;
+        Ok(())
     }
 
     /// Returns the segment with the given `id`, if any.
@@ -514,9 +986,9 @@ impl Transcript {
     /// to keep it. The render and the override change together.
     ///
     /// # Errors
-    /// - [`TranscriptError::Finalized`] if the transcript has been
-    ///   finalized (see [`Self::mark_finalized`]).
     /// - [`TranscriptError::UnknownSegment`] if no segment has `id`.
+    /// - [`TranscriptError::Sealed`] if the segment is sealed (see
+    ///   [`Self::seal_through`]).
     /// - [`TranscriptError::ZeroDuration`] if `render`'s duration is zero
     ///   (the same rule [`Self::new`] enforces; without it a saved transcript
     ///   could never be reloaded via [`Self::from_stored`]).
@@ -594,13 +1066,13 @@ impl Transcript {
         render: Rendered,
         spoken: Option<String>,
     ) -> Result<Rendered, TranscriptError> {
-        if self.finalized {
-            return Err(TranscriptError::Finalized);
-        }
         let idx = usize::try_from(id.get())
             .ok()
             .filter(|&i| i < self.segments.len())
             .ok_or(TranscriptError::UnknownSegment(id))?;
+        if idx < self.sealed {
+            return Err(TranscriptError::Sealed(id));
+        }
         if render.duration.is_zero() {
             return Err(TranscriptError::ZeroDuration(id));
         }

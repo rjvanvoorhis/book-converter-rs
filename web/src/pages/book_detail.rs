@@ -7,18 +7,121 @@ use leptos_router::hooks::use_params_map;
 
 use crate::api::audit::{
     delete_transcript, finalized_audio_url, get_analysis, get_finalized_audio,
-    list_transcripts_for_book, Analysis, FinalizedAudio, TranscriptSummary,
+    list_transcripts_for_book, Analysis, FinalizedAudio, LibraryState, TranscriptSummary,
 };
 use crate::api::jobs::{
-    await_job, await_job_with, create_job, CreateJob, JobStatus, Narration, UncastPolicy,
+    await_job, await_job_with, create_job, get_job, CreateJob, ExtractionSource, JobStatus,
+    Narration, UncastPolicy, UpdateReport,
 };
-use crate::api::library::{get_book, Book};
+use crate::api::library::{get_book, get_library_link, set_library_link, Book};
+use crate::api::library_ebooks::{list_library_ebooks, LibraryEbook};
 use crate::api::narration::{list_dicts, list_engines, list_voices, Dict, Engine, Voice};
 use crate::api::speakers::{get_attribution, Attribution};
+use crate::api::uploads::upload_file;
 use crate::components::{
-    Alert, AnalysisBadge, Badge, ErrorBanner, FinalizedBadge, Glyph, Icon, IconSize, ProgressBar,
-    Tone,
+    Alert, AnalysisBadge, Badge, ErrorBanner, FinalizedBadge, Glyph, Icon, IconSize, LibraryBadge,
+    NewChaptersBadge, ProgressBar, Tone,
 };
+
+/// The one next step a generated audiobook's row offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowAction {
+    Narrate,
+    Finalize,
+    Send,
+    Replace,
+}
+
+impl RowAction {
+    fn button_label(self) -> &'static str {
+        match self {
+            Self::Narrate => "Narrate new chapters",
+            Self::Finalize => "Finalize",
+            Self::Send => "Send to library",
+            Self::Replace => "Replace in library",
+        }
+    }
+
+    /// What the progress bar says while the job runs.
+    fn job_label(self) -> &'static str {
+        match self {
+            Self::Narrate => "Narrating new chapters",
+            Self::Finalize => "Finalizing",
+            Self::Send | Self::Replace => "Sending to the library",
+        }
+    }
+
+    /// The confirm shown first, as on the audit page; `None` runs at once.
+    fn confirm_message(self, first_finalize: bool, in_library: bool) -> Option<&'static str> {
+        match self {
+            Self::Narrate | Self::Send => None,
+            Self::Finalize if first_finalize => Some(
+                "Finalize this audiobook? Each segment's audio is deleted afterwards, \
+                 so segments can no longer be played, analyzed, or regenerated.",
+            ),
+            Self::Finalize if in_library => Some(
+                "Finalize the changes to this audiobook? \
+                 The new chapters' segment audio is deleted afterwards. \
+                 The copy in your library is replaced.",
+            ),
+            Self::Finalize => Some(
+                "Finalize the changes to this audiobook? \
+                 The new chapters' segment audio is deleted afterwards.",
+            ),
+            Self::Replace => Some(
+                "Replace the version in your library with this one? \
+                 The other version's audio comes back to this computer.",
+            ),
+        }
+    }
+}
+
+/// Runs one `update_book` job and returns its report, or the message (and
+/// tone) to show instead.
+///
+/// The server attaches the report just after marking the job succeeded, so
+/// a `Succeeded` job without one is re-fetched a few times before it counts
+/// as missing.
+async fn run_update_job(
+    book: String,
+    source: ExtractionSource,
+    dry_run: bool,
+) -> Result<UpdateReport, (Tone, String)> {
+    const REPORT_RETRIES: usize = 10;
+    const REPORT_RETRY_MS: u64 = 200;
+    let job = create_job(&CreateJob::UpdateBook {
+        book,
+        source,
+        dry_run,
+    })
+    .await
+    .map_err(|e| (Tone::Danger, format!("Failed to start: {e}")))?;
+    let mut finished = await_job(&job.id)
+        .await
+        .map_err(|e| (Tone::Danger, format!("Failed to check job status: {e}")))?;
+    match finished.status.clone() {
+        JobStatus::Succeeded => {
+            for _ in 0..REPORT_RETRIES {
+                if finished.report.is_some() {
+                    break;
+                }
+                gloo_timers::future::sleep(std::time::Duration::from_millis(REPORT_RETRY_MS)).await;
+                finished = get_job(&job.id)
+                    .await
+                    .map_err(|e| (Tone::Danger, format!("Failed to check job status: {e}")))?;
+            }
+            finished.report.ok_or((
+                Tone::Danger,
+                "The server did not report what the update would do.".to_owned(),
+            ))
+        }
+        JobStatus::Failed { reason } => Err((Tone::Danger, reason)),
+        JobStatus::Cancelled => Err((Tone::Info, "Cancelled.".to_owned())),
+        JobStatus::Queued | JobStatus::Running { .. } => {
+            unreachable!("await_job only returns once the job leaves Queued/Running")
+        }
+    }
+}
 
 /// A book's pipeline hub: extract (always done, since you can only be here
 /// for an already-extracted book) -> attribute speakers (optional) -> cast
@@ -39,8 +142,30 @@ pub fn BookDetail() -> impl IntoView {
         RwSignal::new(HashMap::<String, (Option<Analysis>, Option<FinalizedAudio>)>::new());
     let deleting = RwSignal::new(None::<String>);
     let error = RwSignal::new(None::<String>);
+    // The audiobook library work this book is linked to, and the library's
+    // ebooks without audio to link it to (`None` while unknown, or when no
+    // library is configured).
+    let library_work = RwSignal::new(None::<String>);
+    let library_ebooks = RwSignal::new(None::<Vec<LibraryEbook>>);
+    let link_open = RwSignal::new(false);
+    let link_choice = RwSignal::new(String::new());
+    let link_busy = RwSignal::new(false);
+    let link_error = RwSignal::new(None::<String>);
 
     let book_id = move || params.read().get("id").unwrap_or_default();
+
+    let reload_link = move || {
+        let id = book_id();
+        if id.is_empty() {
+            return;
+        }
+        spawn_local(async move {
+            match get_library_link(&id).await {
+                Ok(work) => library_work.set(work),
+                Err(e) => error.set(Some(e.to_string())),
+            }
+        });
+    };
 
     let reload = move || {
         let id = book_id();
@@ -54,6 +179,13 @@ pub fn BookDetail() -> impl IntoView {
                     Ok(b) => book.set(Some(b)),
                     Err(e) => error.set(Some(e.to_string())),
                 }
+            }
+        });
+        reload_link();
+        spawn_local(async move {
+            match list_library_ebooks().await {
+                Ok(ebooks) => library_ebooks.set(ebooks),
+                Err(e) => error.set(Some(e.to_string())),
             }
         });
         spawn_local({
@@ -269,9 +401,187 @@ pub fn BookDetail() -> impl IntoView {
         });
     };
 
+    // --- Update the book from a newer copy of the story ---
+    let update_open = RwSignal::new(false);
+    // "ao3" | "epub"
+    let update_kind = RwSignal::new("ao3".to_string());
+    let update_source = RwSignal::new(None::<ExtractionSource>);
+    let update_busy = RwSignal::new(None::<&'static str>);
+    let update_preview = RwSignal::new(None::<UpdateReport>);
+    let update_message = RwSignal::new(None::<(Tone, String)>);
+
+    // Dry-runs the update against an uploaded source, to show what it would do.
+    let preview_update = move |source: ExtractionSource| {
+        update_busy.set(Some("Checking…"));
+        spawn_local(async move {
+            match run_update_job(book_id(), source, true).await {
+                Ok(report) => update_preview.set(Some(report)),
+                Err((tone, message)) => update_message.set(Some((tone, message))),
+            }
+            update_busy.set(None);
+        });
+    };
+
+    let on_pick_update_file = move |ev: leptos::ev::Event| {
+        let input = event_target::<web_sys::HtmlInputElement>(&ev);
+        let Some(file) = input.files().and_then(|files| files.item(0)) else {
+            return;
+        };
+        update_preview.set(None);
+        update_message.set(None);
+        update_source.set(None);
+        update_busy.set(Some("Uploading…"));
+        let kind = update_kind.get_untracked();
+        spawn_local(async move {
+            match upload_file(&file, &kind).await {
+                Ok(path) => {
+                    let source = if kind == "epub" {
+                        ExtractionSource::Epub { path }
+                    } else {
+                        ExtractionSource::Ao3 { path }
+                    };
+                    update_source.set(Some(source.clone()));
+                    preview_update(source);
+                }
+                Err(e) => {
+                    update_busy.set(None);
+                    update_message.set(Some((Tone::Danger, format!("Upload failed: {e}"))));
+                }
+            }
+        });
+    };
+
+    let apply_update = move |_| {
+        let Some(source) = update_source.get_untracked() else {
+            return;
+        };
+        update_busy.set(Some("Updating…"));
+        spawn_local(async move {
+            match run_update_job(book_id(), source, false).await {
+                Ok(report) => {
+                    update_preview.set(None);
+                    update_source.set(None);
+                    update_open.set(false);
+                    update_message.set(Some((
+                        Tone::Success,
+                        format!("Updated. {}", report.summary()),
+                    )));
+                    reload();
+                }
+                Err((tone, message)) => update_message.set(Some((tone, message))),
+            }
+            update_busy.set(None);
+        });
+    };
+
+    // --- Link the book to its work in the audiobook library ---
+    let save_link = move |_| {
+        let work = link_choice.get_untracked();
+        if work.is_empty() {
+            return;
+        }
+        link_busy.set(true);
+        link_error.set(None);
+        spawn_local(async move {
+            match set_library_link(&book_id(), &work).await {
+                Ok(_) => {
+                    link_open.set(false);
+                    reload_link();
+                }
+                Err(e) => link_error.set(Some(e.to_string())),
+            }
+            link_busy.set(false);
+        });
+    };
+
+    // --- Row actions: narrate new chapters, finalize, send to the library ---
+    // The transcript a row action is running for, and what it's doing
+    // ("Narrating new chapters", "Finalizing", "Sending to the library").
+    let row_job = RwSignal::new(None::<(String, &'static str)>);
+    let row_progress = RwSignal::new((0_u32, 0_u32));
+    let row_message = RwSignal::new(None::<(Tone, String)>);
+
+    let run_row_job = move |transcript_id: String, label: &'static str, request: CreateJob| {
+        let is_publish = matches!(request, CreateJob::PublishAudiobook { .. });
+        row_job.set(Some((transcript_id, label)));
+        row_progress.set((0, 0));
+        row_message.set(None);
+        spawn_local(async move {
+            let job = match create_job(&request).await {
+                Ok(job) => job,
+                Err(e) => {
+                    row_job.set(None);
+                    row_message.set(Some((Tone::Danger, format!("Failed to start: {e}"))));
+                    return;
+                }
+            };
+            let outcome = await_job_with(&job.id, |status| {
+                if let JobStatus::Running { completed, total } = status {
+                    if *total != 0 {
+                        row_progress.set((*completed, *total));
+                    }
+                }
+            })
+            .await;
+            row_job.set(None);
+            row_progress.set((0, 0));
+            match outcome {
+                Ok(finished) => match finished.status {
+                    JobStatus::Succeeded => reload(),
+                    JobStatus::Failed { reason } => {
+                        let hint = if is_publish && reason.contains("series") {
+                            " Choose a series on the audiobook's page."
+                        } else {
+                            ""
+                        };
+                        row_message.set(Some((Tone::Danger, format!("Failed: {reason}{hint}"))));
+                    }
+                    JobStatus::Cancelled => {
+                        row_message.set(Some((Tone::Info, "Cancelled.".to_owned())));
+                    }
+                    JobStatus::Queued | JobStatus::Running { .. } => {
+                        unreachable!(
+                            "await_job_with only returns once the job leaves Queued/Running"
+                        )
+                    }
+                },
+                Err(e) => row_message.set(Some((
+                    Tone::Danger,
+                    format!("Failed to check job status: {e}"),
+                ))),
+            }
+        });
+    };
+
+    // Confirms where the audit page does, then starts the row's job.
+    let run_row_action =
+        move |transcript_id: String, action: RowAction, first_finalize: bool, in_library: bool| {
+            if let Some(message) = action.confirm_message(first_finalize, in_library) {
+                if !window().confirm_with_message(message).unwrap_or(false) {
+                    return;
+                }
+            }
+            let request = match action {
+                RowAction::Narrate => CreateJob::ExtendTranscript {
+                    transcript: transcript_id.clone(),
+                },
+                RowAction::Finalize => CreateJob::FinalizeAudiobook {
+                    transcript: transcript_id.clone(),
+                },
+                RowAction::Send | RowAction::Replace => CreateJob::PublishAudiobook {
+                    transcript: transcript_id.clone(),
+                    series: None,
+                    replace: action == RowAction::Replace,
+                },
+            };
+            run_row_job(transcript_id, action.job_label(), request);
+        };
+
     view! {
         {move || error.get().map(|m| view! { <ErrorBanner message=m /> })}
-        {move || book.get().map(|b| view! {
+        {move || book.get().map(|b| {
+            let chapter_count = u32::try_from(b.chapters.len()).unwrap_or(u32::MAX);
+            view! {
             <div class="page-header">
                 <div class="page-header-text">
                     <h1>{b.title.clone()}</h1>
@@ -280,15 +590,202 @@ pub fn BookDetail() -> impl IntoView {
             </div>
 
             <section class="panel">
-                <div class="panel-title-row">
-                    <span class="step-number">"1"</span>
-                    <h2>"Extract"</h2>
+                <div class="panel-header">
+                    <div class="panel-title-row">
+                        <span class="step-number">"1"</span>
+                        <h2>"Extract"</h2>
+                    </div>
+                    <div class="cluster">
+                        <span class="hint numeric">
+                            {match b.chapters.len() {
+                                1 => "1 chapter".to_owned(),
+                                n => format!("{n} chapters"),
+                            }}
+                        </span>
+                        <Badge tone=Tone::Success glyph=Glyph::Check label="Extracted" />
+                        <button
+                        class="btn btn-sm"
+                        aria-expanded=move || update_open.get().to_string()
+                        on:click=move |_| update_open.update(|o| *o = !*o)
+                        disabled=move || update_busy.get().is_some()
+                    >
+                        {move || match update_busy.get() {
+                            Some(text) => view! {
+                                <Icon glyph=Glyph::Spinner size=IconSize::Sm />
+                                {text}
+                            }.into_any(),
+                            None => view! {
+                                <Icon glyph=Glyph::Refresh size=IconSize::Sm />
+                                "Update from a newer copy"
+                            }.into_any(),
+                        }}
+                        </button>
+                    </div>
                 </div>
-                <div class="row-meta">
-                    <Badge tone=Tone::Success glyph=Glyph::Check label="Extracted" />
-                    <span class="meta-sep"></span>
-                    <span class="numeric">{format!("{} chapter(s)", b.chapters.len())}</span>
-                </div>
+                {
+                    let title = b.title.clone();
+                    move || library_ebooks.get().map(|ebooks| {
+                        // Ebooks titled like this book first.
+                        let mut ordered = ebooks.clone();
+                        ordered.sort_by_key(|e| !e.title.eq_ignore_ascii_case(&title));
+                        let linked = library_work.get();
+                        let linked_title = linked
+                            .as_ref()
+                            .and_then(|w| ebooks.iter().find(|e| &e.id == w))
+                            .map(|e| e.title.clone());
+                        let default_choice = linked
+                            .clone()
+                            .filter(|w| ordered.iter().any(|e| &e.id == w))
+                            .or_else(|| ordered.first().map(|e| e.id.clone()))
+                            .unwrap_or_default();
+                        let is_linked = linked.is_some();
+                        let toggle = move |_| {
+                            link_choice.set(default_choice.clone());
+                            link_error.set(None);
+                            link_open.update(|o| *o = !*o);
+                        };
+                        view! {
+                            <div class="cluster">
+                                <span class="hint">
+                                    {if is_linked {
+                                        match linked_title {
+                                            Some(t) => format!("Linked to a library work — {t}"),
+                                            None => "Linked to a library work".to_owned(),
+                                        }
+                                    } else {
+                                        "Not linked to a library work. Linking puts the audiobook beside its ebook in the library.".to_owned()
+                                    }}
+                                </span>
+                                <button
+                                    class=if is_linked { "btn btn-sm btn-ghost" } else { "btn btn-sm" }
+                                    aria-expanded=move || link_open.get().to_string()
+                                    on:click=toggle
+                                >
+                                    {if is_linked { "Change" } else { "Link to library ebook" }}
+                                </button>
+                            </div>
+                            {move || link_open.get().then(|| {
+                                let options = ordered.clone();
+                                view! {
+                                    <div class="stacked-form">
+                                        <label>
+                                            "Library ebook"
+                                            <select
+                                                prop:value=move || link_choice.get()
+                                                on:change=move |ev| link_choice.set(event_target_value(&ev))
+                                                disabled=move || link_busy.get()
+                                            >
+                                                {options.into_iter().map(|e| {
+                                                    let label = match &e.series {
+                                                        Some(s) => format!("{} — {} ({s})", e.title, e.author),
+                                                        None => format!("{} — {}", e.title, e.author),
+                                                    };
+                                                    view! { <option value=e.id.clone()>{label}</option> }
+                                                }).collect_view()}
+                                            </select>
+                                        </label>
+                                        <div class="cluster">
+                                            <button
+                                                class="btn"
+                                                on:click=save_link
+                                                disabled=move || link_busy.get()
+                                            >
+                                                "Save link"
+                                            </button>
+                                            <button
+                                                class="btn btn-ghost"
+                                                on:click=move |_| link_open.set(false)
+                                            >
+                                                "Cancel"
+                                            </button>
+                                        </div>
+                                        {move || link_error.get().map(|m| view! {
+                                            <Alert tone=Tone::Danger message=m />
+                                        })}
+                                    </div>
+                                }
+                            })}
+                        }
+                    })
+                }
+                <Show when=move || update_open.get()>
+                    <div class="stacked-form">
+                        <label>
+                            "Source"
+                            <select
+                                prop:value=move || update_kind.get()
+                                on:change=move |ev| {
+                                    update_kind.set(event_target_value(&ev));
+                                    update_source.set(None);
+                                    update_preview.set(None);
+                                }
+                                disabled=move || update_busy.get().is_some()
+                            >
+                                <option value="ao3">"AO3 HTML download"</option>
+                                <option value="epub">"EPUB file"</option>
+                            </select>
+                        </label>
+                        <label>
+                            "File"
+                            <input
+                                type="file"
+                                accept=move || if update_kind.get() == "epub" {
+                                    ".epub"
+                                } else {
+                                    ".html,.htm"
+                                }
+                                on:change=on_pick_update_file
+                                disabled=move || update_busy.get().is_some()
+                            />
+                            <span class="field-hint">
+                                "Upload the whole story again. Chapters that are already narrated are kept; only what comes after them is replaced."
+                            </span>
+                        </label>
+                        {move || update_preview.get().map(|report| {
+                            let changes = report.changes_anything();
+                            let warn = report.transcripts_trimmed > 0 && !report.dropped.is_empty();
+                            let trimmed = report.transcripts_trimmed;
+                            view! {
+                                <Alert
+                                    tone=Tone::Info
+                                    title="This update would:"
+                                    message=report.summary()
+                                />
+                                {warn.then(|| view! {
+                                    <Alert
+                                        tone=Tone::Warning
+                                        message=format!(
+                                            "The replaced chapters are removed from {trimmed} audiobook(s) of this book. This can't be undone."
+                                        )
+                                    />
+                                })}
+                                {changes.then(|| view! {
+                                    <div class="cluster">
+                                        <button
+                                            class="btn"
+                                            on:click=apply_update
+                                            disabled=move || update_busy.get().is_some()
+                                        >
+                                            "Apply update"
+                                        </button>
+                                        <button
+                                            class="btn btn-ghost"
+                                            on:click=move |_| {
+                                                update_preview.set(None);
+                                                update_source.set(None);
+                                            }
+                                        >
+                                            "Cancel"
+                                        </button>
+                                    </div>
+                                })}
+                            }
+                        })}
+                    </div>
+                </Show>
+                {move || update_message.get().map(|(tone, message)| view! {
+                    <Alert tone=tone message=message />
+                })}
             </section>
 
             <section class="panel">
@@ -356,86 +853,188 @@ pub fn BookDetail() -> impl IntoView {
                 {move || (!transcripts.get().is_empty()).then(|| view! {
                     <div>
                         <div class="label-caps">"Already generated"</div>
-                        <ul class="list">
-                            {transcripts.get().into_iter().map(|t| {
-                                let href = format!("/transcripts/{}", t.id);
-                                let (analysis, finalized) = transcript_status
-                                    .get()
-                                    .get(&t.id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let revision = t.revision;
-                                let has_finalized = finalized.is_some();
-                                let audio_href = finalized_audio_url(&t.id);
-                                let is_deleting = {
-                                    let transcript_id = t.id.clone();
-                                    move || deleting.get().as_deref() == Some(transcript_id.as_str())
-                                };
-                                let is_deleting_label = {
-                                    let transcript_id = t.id.clone();
-                                    move || deleting.get().as_deref() == Some(transcript_id.as_str())
-                                };
-                                view! {
-                                    <li>
-                                        <div class="row">
-                                            <Icon glyph=Glyph::Waveform />
-                                            <div class="row-main">
-                                                <div class="row-title">
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>"Audiobook"</th>
+                                        <th>"Chapters"</th>
+                                        <th>"Status"</th>
+                                        <th>"Library"</th>
+                                        <th class="col-actions"></th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {transcripts.get().into_iter().map(|t| {
+                                        let href = format!("/transcripts/{}", t.id);
+                                        let (analysis, finalized) = transcript_status
+                                            .get()
+                                            .get(&t.id)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        let revision = t.revision;
+                                        let audio_href = finalized_audio_url(&t.id);
+                                        let is_deleting = {
+                                            let transcript_id = t.id.clone();
+                                            Signal::derive(move || {
+                                                deleting.get().as_deref() == Some(transcript_id.as_str())
+                                            })
+                                        };
+                                        // `chapters == 0` is an older server: show nothing.
+                                        let missing = if t.chapters == 0 {
+                                            0
+                                        } else {
+                                            chapter_count.saturating_sub(t.chapters)
+                                        };
+                                        let stale = finalized
+                                            .as_ref()
+                                            .is_some_and(|f| f.revision != t.revision);
+                                        let library = finalized.as_ref().map(|f| f.library.clone());
+                                        let in_library = library == Some(LibraryState::InLibrary);
+                                        // First match wins; publishing needs a loaded `FinalizedAudio`.
+                                        let action = if missing > 0 {
+                                            Some(RowAction::Narrate)
+                                        } else if !t.finalized || stale {
+                                            Some(RowAction::Finalize)
+                                        } else {
+                                            finalized.as_ref().filter(|f| f.can_publish()).and_then(|f| {
+                                                match f.library {
+                                                    LibraryState::NotInLibrary | LibraryState::Missing => {
+                                                        Some(RowAction::Send)
+                                                    }
+                                                    LibraryState::OtherTranscript { .. } => {
+                                                        Some(RowAction::Replace)
+                                                    }
+                                                    LibraryState::InLibrary | LibraryState::Unknown => None,
+                                                }
+                                            })
+                                        };
+                                        let first_finalize = t.sealed_segments == 0;
+                                        let has_finalized = finalized.is_some();
+                                        let is_running_this = {
+                                            let transcript_id = t.id.clone();
+                                            move || {
+                                                row_job
+                                                    .get()
+                                                    .is_some_and(|(id, _)| id == transcript_id)
+                                            }
+                                        };
+                                        view! {
+                                            <tr>
+                                                <td>
                                                     <A href=href>
-                                                        {format!("{} — revision {revision}", t.engine)}
+                                                        {format!("{} · revision {revision}", t.engine)}
                                                     </A>
-                                                </div>
-                                                <div class="row-meta">
-                                                    // Analysis is moot once clips are gone.
-                                                    {(!t.finalized).then(|| view! {
-                                                        <AnalysisBadge
-                                                            analysis=analysis
+                                                </td>
+                                                <td>
+                                                    <span class="numeric">
+                                                        {if t.chapters > 0 {
+                                                            format!("{} / {chapter_count}", t.chapters)
+                                                        } else {
+                                                            "—".to_owned()
+                                                        }}
+                                                    </span>
+                                                </td>
+                                                <td>
+                                                    <div class="cluster">
+                                                        {(missing > 0).then(|| view! {
+                                                            <NewChaptersBadge count=missing />
+                                                        })}
+                                                        // Analysis is moot once clips are gone.
+                                                        {(!t.finalized).then(|| view! {
+                                                            <AnalysisBadge
+                                                                analysis=analysis
+                                                                current_revision=revision
+                                                            />
+                                                        })}
+                                                        <FinalizedBadge
+                                                            finalized=finalized
                                                             current_revision=revision
                                                         />
+                                                    </div>
+                                                </td>
+                                                <td>
+                                                    {library.map(|library| view! {
+                                                        <LibraryBadge library=library />
                                                     })}
-                                                    <FinalizedBadge
-                                                        finalized=finalized
-                                                        current_revision=revision
-                                                    />
-                                                    {has_finalized.then(|| view! {
-                                                        <a
-                                                            class="btn btn-ghost btn-icon btn-sm"
-                                                            href=audio_href
-                                                            download=""
-                                                            aria-label="Download m4b"
+                                                </td>
+                                                <td class="col-actions">
+                                                    <div class="row-actions">
+                                                        {action.map(|action| view! {
+                                                            <button
+                                                                class="btn btn-sm"
+                                                                on:click={
+                                                                    let transcript_id = t.id.clone();
+                                                                    move |_| run_row_action(
+                                                                        transcript_id.clone(),
+                                                                        action,
+                                                                        first_finalize,
+                                                                        in_library,
+                                                                    )
+                                                                }
+                                                                disabled=move || row_job.get().is_some()
+                                                            >
+                                                                {move || if is_running_this() {
+                                                                    view! {
+                                                                        <Icon glyph=Glyph::Spinner size=IconSize::Sm />
+                                                                        {format!("{}…", action.job_label())}
+                                                                    }.into_any()
+                                                                } else {
+                                                                    view! {
+                                                                        {(action == RowAction::Narrate).then(|| view! {
+                                                                            <Icon glyph=Glyph::Waveform size=IconSize::Sm />
+                                                                        })}
+                                                                        {action.button_label()}
+                                                                    }.into_any()
+                                                                }}
+                                                            </button>
+                                                        })}
+                                                        {has_finalized.then(|| view! {
+                                                            <a
+                                                                class="btn btn-ghost btn-icon btn-sm"
+                                                                href=audio_href
+                                                                download=""
+                                                                aria-label="Download m4b"
+                                                            >
+                                                                <Icon
+                                                                    glyph=Glyph::Download
+                                                                    size=IconSize::Sm
+                                                                />
+                                                            </a>
+                                                        })}
+                                                        <button
+                                                            class="btn btn-danger btn-sm btn-icon"
+                                                            aria-label="Delete this audiobook"
+                                                            on:click={
+                                                                let transcript_id = t.id.clone();
+                                                                move |_| delete_transcript_click(transcript_id.clone())
+                                                            }
+                                                            disabled=move || is_deleting.get() || row_job.get().is_some()
                                                         >
-                                                            <Icon
-                                                                glyph=Glyph::Download
-                                                                size=IconSize::Sm
-                                                            />
-                                                        </a>
-                                                    })}
-                                                </div>
-                                            </div>
-                                            <div class="row-actions">
-                                                <button
-                                                    class="btn btn-danger btn-sm"
-                                                    on:click={
-                                                        let transcript_id = t.id.clone();
-                                                        move |_| delete_transcript_click(transcript_id.clone())
-                                                    }
-                                                    disabled=is_deleting
-                                                >
-                                                    {move || if is_deleting_label() {
-                                                        view! { "Deleting…" }.into_any()
-                                                    } else {
-                                                        view! {
-                                                            <Icon glyph=Glyph::Trash size=IconSize::Sm />
-                                                            "Delete"
-                                                        }.into_any()
-                                                    }}
-                                                </button>
-                                            </div>
-                                        </div>
-                                    </li>
-                                }
-                            }).collect_view()}
-                        </ul>
+                                                            {move || if is_deleting.get() {
+                                                                view! { <Icon glyph=Glyph::Spinner size=IconSize::Sm /> }.into_any()
+                                                            } else {
+                                                                view! { <Icon glyph=Glyph::Trash size=IconSize::Sm /> }.into_any()
+                                                            }}
+                                                        </button>
+                                                    </div>
+                                                </td>
+                                            </tr>
+                                        }
+                                    }).collect_view()}
+                                </tbody>
+                            </table>
+                        </div>
+                        <Show when=move || row_job.get().is_some()>
+                            <ProgressBar
+                                completed=Signal::derive(move || row_progress.get().0)
+                                total=Signal::derive(move || row_progress.get().1)
+                                label=row_job.get().map_or("", |(_, label)| label)
+                            />
+                        </Show>
+                        {move || row_message.get().map(|(tone, message)| view! {
+                            <Alert tone=tone message=message />
+                        })}
                     </div>
                 })}
                 {move || attribution.get().filter(|a| !a.spans.is_empty()).map(|_| view! {
@@ -562,6 +1161,6 @@ pub fn BookDetail() -> impl IntoView {
                     }).collect_view()}
                 </ol>
             </section>
-        })}
+        }})}
     }
 }

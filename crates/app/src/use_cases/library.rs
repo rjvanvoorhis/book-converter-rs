@@ -3,14 +3,18 @@
 
 use domain::{
     book::{Book, BookError},
-    ids::{BookId, ChapterIdx, SeriesId},
+    ids::{BookId, ChapterIdx, SeriesId, TranscriptId},
+    publication::{LibraryLink, LibraryLinkError},
     series::{Membership, Series, SeriesError},
 };
 
+use super::library_state::standings_of_claims;
 use crate::ports::{
+    library::{LibraryPublisher, LibraryStanding},
     persistence::{
-        BookOverview, BookOverviews, BookOverviewsError, BookRepository, BookRepositoryError, Page,
-        PageRequest, SeriesRepository, SeriesRepositoryError,
+        BookOverview, BookOverviews, BookOverviewsError, BookRepository, BookRepositoryError,
+        LibraryEntryRepository, LibraryEntryRepositoryError, Page, PageRequest, SeriesRepository,
+        SeriesRepositoryError,
     },
     system::IdGenerator,
 };
@@ -98,19 +102,36 @@ impl<R: BookRepository> ListBooks<R> {
     }
 }
 
-/// Lists books as [`BookOverview`]s, a page at a time.
-pub struct ListBookOverviews<O> {
-    overviews: O,
+/// A book in the listing, with its library state checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedBook {
+    /// The book's recorded facts.
+    pub overview: BookOverview,
+    /// Where its audio stands in the library, as the library reports it.
+    pub library: LibraryStanding,
 }
 
-impl<O: BookOverviews> ListBookOverviews<O> {
-    /// Creates the use case over `overviews`.
-    pub const fn new(overviews: O) -> Self {
-        Self { overviews }
+/// Lists books as [`ListedBook`]s, a page at a time.
+pub struct ListBookOverviews<O, P> {
+    overviews: O,
+    publisher: Option<P>,
+}
+
+impl<O: BookOverviews, P: LibraryPublisher> ListBookOverviews<O, P> {
+    /// Creates the use case over `overviews` and, if a library is
+    /// configured, `publisher`.
+    pub const fn new(overviews: O, publisher: Option<P>) -> Self {
+        Self {
+            overviews,
+            publisher,
+        }
     }
 
     /// Returns `page` of the books listing, ordered by title. A page past
-    /// the end is empty; `total` still reports the whole listing.
+    /// the end is empty; `total` still reports the whole listing. Every
+    /// recorded library claim on the page is checked with the library in one
+    /// request; a library that can't be asked makes those books
+    /// [`LibraryStanding::Unknown`], not an error.
     ///
     /// # Errors
     /// [`BookOverviewsError`] if the backing store fails.
@@ -123,7 +144,7 @@ impl<O: BookOverviews> ListBookOverviews<O> {
     /// use domain::ids::BookId;
     /// use uuid::Uuid;
     /// use app::ports::persistence::{BookOverview, PageRequest};
-    /// use app::testing::InMemoryBookOverviews;
+    /// use app::testing::{FakeLibraryPublisher, InMemoryBookOverviews};
     /// use app::use_cases::library::ListBookOverviews;
     ///
     /// # #[tokio::main(flavor = "current_thread")]
@@ -137,7 +158,7 @@ impl<O: BookOverviews> ListBookOverviews<O> {
     ///     words: 4,
     ///     speakers_detected: false,
     ///     transcripts: Vec::new(),
-    ///     in_library: None,
+    ///     library_claim: None,
     ///     library_work: None,
     /// };
     /// let overviews = InMemoryBookOverviews::new(vec![
@@ -149,16 +170,16 @@ impl<O: BookOverviews> ListBookOverviews<O> {
     ///     number: NonZeroU32::new(number).unwrap(),
     ///     size: NonZeroU32::new(2).unwrap(),
     /// };
-    /// let list = ListBookOverviews::new(&overviews);
+    /// let list = ListBookOverviews::new(&overviews, None::<&FakeLibraryPublisher>);
     ///
     /// let first = list.run(page(1)).await?;
     /// assert_eq!(first.total, 3);
-    /// let titles: Vec<&str> = first.items.iter().map(|o| o.title.as_str()).collect();
+    /// let titles: Vec<&str> = first.items.iter().map(|o| o.overview.title.as_str()).collect();
     /// assert_eq!(titles, ["Apple", "Mango"]);
     ///
     /// let second = list.run(page(2)).await?;
     /// assert_eq!(second.items.len(), 1);
-    /// assert_eq!(second.items[0].title, "zebra");
+    /// assert_eq!(second.items[0].overview.title, "zebra");
     ///
     /// let past_the_end = list.run(page(3)).await?;
     /// assert!(past_the_end.items.is_empty());
@@ -166,8 +187,23 @@ impl<O: BookOverviews> ListBookOverviews<O> {
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn run(&self, page: PageRequest) -> Result<Page<BookOverview>, BookOverviewsError> {
-        self.overviews.list(page).await
+    pub async fn run(&self, page: PageRequest) -> Result<Page<ListedBook>, BookOverviewsError> {
+        let Page { items, total } = self.overviews.list(page).await?;
+        let claims: Vec<Option<(TranscriptId, String)>> = items
+            .iter()
+            .map(|o| {
+                o.library_claim
+                    .as_ref()
+                    .map(|c| (c.transcript, c.handle.clone()))
+            })
+            .collect();
+        let standings = standings_of_claims(self.publisher.as_ref(), &claims).await;
+        let items = items
+            .into_iter()
+            .zip(standings)
+            .map(|(overview, library)| ListedBook { overview, library })
+            .collect();
+        Ok(Page { items, total })
     }
 }
 
@@ -348,6 +384,137 @@ impl<R: BookRepository> RenameChapter<R> {
         record.rename_chapter(chapter, title)?;
         self.repo.save(&record).await?;
         Ok(())
+    }
+}
+
+/// Records that a book is the same work as one the audiobook library already
+/// holds, so publishing puts its audio beside that work. Replaces any earlier
+/// link.
+pub struct LinkLibraryWork<B, E> {
+    books: B,
+    entries: E,
+}
+
+/// Errors returned by [`LinkLibraryWork::run`].
+#[derive(Debug, thiserror::Error)]
+pub enum LinkLibraryWorkError {
+    /// No book has the given id.
+    #[error("no such book: {0}")]
+    BookNotFound(BookId),
+    /// The work reference was rejected.
+    #[error(transparent)]
+    Link(#[from] LibraryLinkError),
+    /// The book repository failed.
+    #[error(transparent)]
+    Books(#[from] BookRepositoryError),
+    /// The library entry repository failed.
+    #[error(transparent)]
+    Entries(#[from] LibraryEntryRepositoryError),
+}
+
+impl<B: BookRepository, E: LibraryEntryRepository> LinkLibraryWork<B, E> {
+    /// Creates the use case over `books` and `entries`.
+    pub const fn new(books: B, entries: E) -> Self {
+        Self { books, entries }
+    }
+
+    /// Links `book` to the library work `work`, replacing any earlier link,
+    /// and returns the saved link. `work` is opaque and is not checked
+    /// against the library.
+    ///
+    /// # Errors
+    /// See [`LinkLibraryWorkError`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::book::{Book, BookSource, Chapter};
+    /// use domain::ids::BookId;
+    /// use uuid::Uuid;
+    /// use app::testing::{InMemoryBookRepository, InMemoryLibraryEntryRepository};
+    /// use app::use_cases::library::{GetLibraryLink, LinkLibraryWork, LinkLibraryWorkError};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let books = InMemoryBookRepository::default();
+    /// let entries = InMemoryLibraryEntryRepository::default();
+    /// let id = BookId::from_uuid(Uuid::nil());
+    /// let chapter = Chapter::new(None, "Once upon a time.".to_owned())?;
+    /// books.seed(Book::new(id, "A Tale", "", BookSource::Epub, vec![chapter])?);
+    ///
+    /// let link = LinkLibraryWork::new(&books, &entries).run(id, "work-1").await?;
+    /// assert_eq!(link.work(), "work-1");
+    /// let got = GetLibraryLink::new(&entries).run(id).await?;
+    /// assert_eq!(got, Some(link));
+    ///
+    /// // Linking again replaces the earlier link.
+    /// LinkLibraryWork::new(&books, &entries).run(id, "work-2").await?;
+    /// let got = GetLibraryLink::new(&entries).run(id).await?.unwrap();
+    /// assert_eq!(got.work(), "work-2");
+    ///
+    /// // An empty work reference is rejected.
+    /// let err = LinkLibraryWork::new(&books, &entries).run(id, "  ").await;
+    /// assert!(matches!(err, Err(LinkLibraryWorkError::Link(_))));
+    ///
+    /// // So is an unknown book.
+    /// let missing = BookId::from_uuid(Uuid::from_u128(9));
+    /// let err = LinkLibraryWork::new(&books, &entries).run(missing, "work-1").await;
+    /// assert!(matches!(err, Err(LinkLibraryWorkError::BookNotFound(_))));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn run(&self, book: BookId, work: &str) -> Result<LibraryLink, LinkLibraryWorkError> {
+        if self.books.get(book).await?.is_none() {
+            return Err(LinkLibraryWorkError::BookNotFound(book));
+        }
+        let link = LibraryLink::new(book, work)?;
+        self.entries.save_link(&link).await?;
+        Ok(link)
+    }
+}
+
+/// Returns the library work a book is linked to, if any.
+pub struct GetLibraryLink<E> {
+    entries: E,
+}
+
+impl<E: LibraryEntryRepository> GetLibraryLink<E> {
+    /// Creates the use case over `entries`.
+    pub const fn new(entries: E) -> Self {
+        Self { entries }
+    }
+
+    /// Returns `book`'s link, or `None` if it has none.
+    ///
+    /// # Errors
+    /// [`LibraryEntryRepositoryError`] if the backing store fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::ids::BookId;
+    /// use domain::publication::LibraryLink;
+    /// use uuid::Uuid;
+    /// use app::testing::InMemoryLibraryEntryRepository;
+    /// use app::use_cases::library::GetLibraryLink;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let entries = InMemoryLibraryEntryRepository::default();
+    /// let book = BookId::from_uuid(Uuid::nil());
+    /// assert_eq!(GetLibraryLink::new(&entries).run(book).await?, None);
+    ///
+    /// entries.seed_link(LibraryLink::new(book, "work-1")?);
+    /// let link = GetLibraryLink::new(&entries).run(book).await?.unwrap();
+    /// assert_eq!(link.work(), "work-1");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn run(
+        &self,
+        book: BookId,
+    ) -> Result<Option<LibraryLink>, LibraryEntryRepositoryError> {
+        self.entries.get_link(book).await
     }
 }
 
@@ -585,11 +752,68 @@ mod tests {
     use domain::series::Membership;
     use uuid::Uuid;
 
+    use std::num::NonZeroU32;
+
+    use domain::book::BookSource;
+    use domain::ids::TranscriptId;
+
     use super::{
-        AddToSeries, AddToSeriesError, CreateSeries, CreateSeriesError, RenameSeries,
-        RenameSeriesError, Reorder, ReorderError,
+        AddToSeries, AddToSeriesError, CreateSeries, CreateSeriesError, ListBookOverviews,
+        RenameSeries, RenameSeriesError, Reorder, ReorderError,
     };
-    use crate::testing::{InMemorySeriesRepository, SequentialIds};
+    use crate::ports::{
+        library::LibraryStanding,
+        persistence::{BookOverview, LibraryClaim, PageRequest},
+    };
+    use crate::testing::{
+        FakeLibraryPublisher, InMemoryBookOverviews, InMemorySeriesRepository, SequentialIds,
+    };
+
+    #[tokio::test]
+    async fn a_page_asks_the_library_once_and_marks_what_it_denies() {
+        let overview = |n: u128, claim: Option<&str>| BookOverview {
+            id: BookId::from_uuid(Uuid::from_u128(n)),
+            title: format!("Book {n}"),
+            author: String::new(),
+            source: BookSource::Epub,
+            chapters: 1,
+            words: 1,
+            speakers_detected: false,
+            transcripts: Vec::new(),
+            library_claim: claim.map(|h| LibraryClaim {
+                transcript: TranscriptId::from_uuid(Uuid::from_u128(n)),
+                handle: h.to_owned(),
+            }),
+            library_work: None,
+        };
+        let overviews = InMemoryBookOverviews::new(vec![
+            overview(1, Some("/lib/1.m4b")),
+            overview(2, Some("/lib/2.m4b")),
+            overview(3, None),
+        ]);
+        let publisher = FakeLibraryPublisher::default();
+        publisher.mark_absent("/lib/2.m4b");
+
+        let page = ListBookOverviews::new(&overviews, Some(&publisher))
+            .run(PageRequest {
+                number: NonZeroU32::new(1).unwrap(),
+                size: NonZeroU32::new(10).unwrap(),
+            })
+            .await
+            .unwrap();
+
+        let t = |n: u128| TranscriptId::from_uuid(Uuid::from_u128(n));
+        let standings: Vec<_> = page.items.iter().map(|b| b.library).collect();
+        assert_eq!(
+            standings,
+            [
+                LibraryStanding::InLibrary(t(1)),
+                LibraryStanding::Missing(t(2)),
+                LibraryStanding::NotInLibrary,
+            ]
+        );
+        assert_eq!(publisher.presence_checks().len(), 1);
+    }
 
     #[tokio::test]
     async fn create_series_rejects_empty_name() {

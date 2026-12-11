@@ -9,7 +9,7 @@ Everything long-running is a **job** executed by a worker; REST returns
 
 | Area | Use cases |
 |---|---|
-| Jobs (worker-executed) | `ExtractBook`, `ExtractSpeakers`, `GenerateAudiobook`, `AnalyzeSegments`, `RegenerateSegments`, `CleanSegments`, `FinalizeAudiobook` |
+| Jobs (worker-executed) | `ExtractBook`, `ExtractSpeakers`, `GenerateAudiobook`, `AnalyzeSegments`, `RegenerateSegments`, `CleanSegments`, `FinalizeAudiobook`, `UpdateBook`, `ExtendTranscript` |
 | Job control | `GetJob`, `ListJobs`, `CancelJob` |
 | Library | `GetBook`, `ListBooks`, series CRUD, `AddToSeries`, `Reorder` |
 | Audiobook library import | `ListLibraryEbooks`, `StartImportLibraryEbook` (fetch, then an ordinary `ExtractBook` job) |
@@ -70,7 +70,12 @@ dict ids, `Vec<Segment>`, `revision`. A `Transcript` only exists when every
 segment has audio; in-flight progress belongs to the job. Segment starts are
 *not stored*; `timeline()` computes prefix sums of integer-millisecond
 durations. `replace_render` swaps one segment's audio, returns the old render,
-and bumps `revision`.
+and bumps `revision`. The first `sealed` segments are in the finished m4b and
+have no clips (`seal_through`; fully sealed is finalized, and the boundary is
+always a chapter boundary); `replace_render` refuses a sealed segment.
+`truncate_from_chapter` drops a tail and `append` adds new chapters, each
+bumping `revision`. An optional `Voicing { narrator, narration }` records what
+the transcript was generated with, inferred from its segments when absent.
 
 **Segment**: id (= position), chapter, speaker, original `text` (what an auditor
 reads), `spoken: Option<String>` (a spoken-only override of `text`; `None`
@@ -91,7 +96,7 @@ paragraphs (blank-line separated — an assumption tied to still-open question
 #4) are packed greedily toward `target_chars` without ever being split; a
 paragraph that alone exceeds the target just stands as its own segment.
 
-**Job** **[done]**: `id: JobId`, `kind: JobKind` (the six kinds above, a plain
+**Job** **[done]**: `id: JobId`, `kind: JobKind` (the kinds above, including `UpdateBook` and `ExtendTranscript`, a plain
 tag with no payload), `state: JobState` (`Queued | Running{progress:
 Progress} | Succeeded | Failed{reason} | Cancelled`), each variant carrying
 only its valid data. `Progress { completed, total }` validates `completed <=
@@ -176,7 +181,9 @@ transitions [done]; `Analysis::new` [done]; `Attribution::new` [done];
 Vec<Problem>>` [done] (returns *all* problems); `segment(book, attribution,
 limits)` [done]; `Speaker::{rename, absorb}` [done]; `Series::{rename,
 add_book, reorder}` [done]; `text::canonicalize` [done];
-`plan_regeneration(params, transcript)` [done]. The domain model's
+`plan_regeneration(params, transcript)` [done]; `diff_chapters` and
+`Book::replace_tail` [done]; `M4bSpec::tail` [done];
+`Transcript::{seal_through, truncate_from_chapter, append}` [done]. The domain model's
 entire pure-logic roadmap is now complete — these last few items were added
 while building the `app` layer, once a use case actually needed them, rather
 than guessed at up front.
@@ -488,7 +495,10 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
     codebase mutates a book's content in place once extracted (`ExtractBook`
     always mints a fresh `BookId`), so the attribution's hash *is* the
     book's current hash for now; a real content-hashing port can replace
-    this once that stops being true.
+    this once that stops being true. (`UpdateBook` has since made that stop
+    being true: it changes a book's chapters in place, and keeps attribution
+    consistent by re-detecting speakers; see "Updating a book appends to its
+    finished audiobook".)
   - `StartGenerateAudiobook` preflights with `plan_generation` *before*
     persisting anything — unlike `ExtractBook`/`ExtractSpeakers`, a bad
     request fails immediately with every `Problem` found, rather than being
@@ -1183,11 +1193,14 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
   above.
   - `domain`: `Transcript` gained `mark_finalized`/`is_finalized`. A
     finalized transcript refuses `replace_render`
-    (`TranscriptError::Finalized`), and `plan_regeneration` reports
-    `RegenerateProblem::Finalized` alone, so `StartRegenerateSegments`
-    rejects the request up front (HTTP 400). There is no un-finalize: the
-    clips an edit would need are gone. The text, speakers, and timeline
-    stay, so the audit page can still show what was read.
+    (`TranscriptError::Sealed` per segment, since the sealed-prefix change
+    below), and `plan_regeneration` reports `RegenerateProblem::Sealed` for
+    each requested segment, so `StartRegenerateSegments` rejects the request
+    up front (HTTP 400). There is no un-finalize: the clips an edit would
+    need are gone. The text, speakers, and timeline stay, so the audit page
+    can still show what was read. (Amended: a finalized transcript can be
+    extended once its book is updated with new chapters, and can then be
+    finalized again; `mark_finalized` now seals every segment.)
   - `app`: `ClipStore` gained `delete` (deleting a missing clip succeeds).
     `RunFinalizeAudiobook`, after writing the m4b, re-fetches the
     transcript and fails with `TranscriptChanged` if its revision moved
@@ -1243,11 +1256,15 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
   a pure `domain` function over book and series (`plan_publication`, giving
   a `ShelfLocation`); the adapter turns it into safe folder names.
   Details:
-  - The port has five methods: `upload` (copy, verify, rename, rescan;
+  - The port has seven methods (the seventh, `moved`, is described in
+    "Publishing drops the library's leftover record when audio moves"
+    below): `upload` (copy, verify, rename, rescan;
     returns the library copy's handle), `download` (a handle this machine
     can read as a file), `retrieve` (copy the library copy to a local
-    destination), `remove` (delete the library copy), and `discard` (delete
-    a superseded local copy; deleting a missing one succeeds).
+    destination), `remove` (delete the library copy), `discard` (delete
+    a superseded local copy; deleting a missing one succeeds), and
+    `present` (ask the library which handles it holds audio for; see "The
+    audiobook library, not our record, says what is in it" below).
     `RunPublishAudiobook` calls `upload`, saves the book's `LibraryEntry`,
     and only then `discard`s the old local copy, best-effort, so a crash
     never leaves the database pointing at a missing file.
@@ -1281,7 +1298,10 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
   `is_published`, and its `path` is now permanent: it is where `adapter-media`
   wrote the m4b, absent from disk while the audio is in the library, and
   where the audio returns to if another transcript of the book replaces
-  it. The library's own handle lives on the `LibraryEntry`.
+  it. The library's own handle lives on the `LibraryEntry`. The entry is a
+  *claim* about which transcript is in the library, not proof that it is:
+  the library confirms it (see "The audiobook library, not our record, says
+  what is in it" below).
   - Replacing brings the previous audio home first, because a finalized
     transcript's clips are gone and its audio cannot be rebuilt. The order
     inside `RunPublishAudiobook` is the design: `retrieve` the previous
@@ -1302,8 +1322,8 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
     replace by accident. Publishing the transcript that already is in the
     library is `AlreadyInLibrary`, also a 400; this removes the earlier
     "publishing again only rescans" path.
-  - `LibraryPublisher` has five methods: `upload` (was `publish`),
-    `download`, `retrieve`, `remove`, and `discard`. `download` returns a
+  - `LibraryPublisher` has seven methods: `upload` (was `publish`),
+    `download`, `retrieve`, `remove`, `discard`, `present` and `moved`. `download` returns a
     handle (a `String`) that this machine can read as a local file, not
     bytes and not a stream: the same convention as `ClipStore::get`, so
     `adapter-http` serves it with `ServeFile` and keeps `Range` support. For
@@ -1639,6 +1659,237 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
     book added some other way is not that library work as far as publishing
     goes, and showing it as imported would hide that.
 
+- **The audiobook library, not our record, says what is in it.** A book's
+  "In library" state used to be read from the app's own `library_entries`
+  table, written when a publish job succeeded; nothing asked the library.
+  On 2026-11-30 that showed 13 books as "In library" that the production
+  Audiobookshelf did not have: they had been published while the
+  configuration pointed at a local test server. The decision (user): the
+  Audiobookshelf API's answer is the source of truth for the flag. When the
+  server can't be asked the state is *unknown*, shown as such, and
+  publishing is refused until it can be.
+  - What the server can say: `GET /api/libraries/{id}/items?limit=0&minified=1`
+    lists every item with its `relPath` (the item's folder relative to the
+    library folder, forward slashes), `isMissing`, and audio counts. It
+    knows which folders hold audio. It does not know which of a book's
+    transcripts produced it, so the local entry still says *which
+    transcript*; the server says *whether that is true*.
+  - The match is by folder. A library handle is the m4b's absolute path as
+    this machine sees it, so an entry is confirmed when its handle's
+    folder, relative to the library folder, equals the `relPath` of an item
+    that has audio and is not missing. A handle outside the configured
+    library folder is never confirmed. The comparison is exact (the server
+    is case-sensitive) and built from path components, never string
+    replacement on a whole path.
+  - `LibraryPublisher::present(&[String]) -> Vec<bool>` asks once for any
+    number of handles. A handle the library has never heard of is `false`;
+    an `Err` means the library could not be asked. Those are different
+    answers and are never collapsed.
+  - `app::ports::library::LibraryStanding` has four states, computed by
+    `use_cases::library_state` (`standings_of`, `GetLibraryStanding`):
+    `NotInLibrary` (nothing recorded), `InLibrary(t)` (recorded and
+    confirmed), `Missing(t)` (recorded, the library reports no audio) and
+    `Unknown(t)` (recorded, and no library is configured or it did not
+    answer). `ListBookOverviews` checks every claim on a page in one
+    `present` call and yields `ListedBook { overview, library }`;
+    `BookOverview::in_library` became `library_claim`
+    (`LibraryClaim { transcript, handle }`). `GET /books` reports
+    `library` (`not_in_library | in_library | missing | unknown`),
+    `in_library` only when confirmed, and `library_transcript` for the other
+    two. `GET /transcripts/{id}/audio` gained the `missing` and `unknown`
+    library states and offers `publish` for `not_in_library`,
+    `other_transcript` and `missing`, never for `in_library` or `unknown`.
+    An unreachable server makes the listing answer 200 with `unknown`, not
+    an error; the item-list request has a 5-second timeout.
+  - Publishing consults the library too. `StartPublishAudiobook` (and the
+    run-time preflight) asks `present` about a recorded entry: confirmed,
+    it is handed to `plan_publication` as before; absent, it is ignored as
+    stale (publishing proceeds as if nothing were there, and saving the new
+    entry overwrites the stale row, since entries are keyed by book); an
+    error is `PublishPreflightError::LibraryUnreachable`, HTTP 409, and
+    nothing is persisted. `domain` is unchanged.
+  - A stale entry is ignored, never deleted automatically. If the server
+    marks everything missing because the NAS dropped out during a scan,
+    deleting rows would lose the only record of where each book's audio
+    went (the local copy is discarded on publish). The row stays and the
+    state reads "missing" until the server sees the audio again or the book
+    is published again.
+  - `upload` waits for the server to list the audio. Its rescan request is
+    asynchronous; without waiting, a book would read "missing" for the
+    seconds after a successful publish. After the scan request it polls
+    `present` every second (configurable) for up to 120 s (configurable),
+    retrying a failed poll, and fails with `ScanNotSeen` if the audio never
+    appears. The file is then in place; sending again retries.
+  - Reading the audio back is unchanged: `LocateFinalizedAudio` (download),
+    `RunPublishAudiobook`'s `retrieve`/`remove` of a replaced transcript,
+    and `DeleteTranscript` act on the file through the mount and already
+    fail clearly if it isn't there. Only the flag and the publish preflight
+    consult the server.
+
+- **Updating a book appends to its finished audiobook.** Some books are fan
+  works still being written ("War Games" is 51 chapters and counting).
+  Finalizing deletes a transcript's clips and makes the m4b the only copy of
+  its audio, and publishing moves that m4b into the library, so the only way
+  to get a new chapter into a book was to extract the updated story as a new
+  book and narrate all 59 hours again. Now the user re-imports the updated
+  story into the existing book, narrates only what is new, and finalizes
+  again, which appends to the existing m4b without re-encoding the audio
+  already in it. Four decisions made with the user: the input is a re-import
+  of the *full* updated story, lined up against the book's existing
+  chapters; an earlier chapter whose text changed is ignored but reported
+  (audio already in the m4b is final); appended chapters inherit the
+  original generation's settings (engine, narrator voice, dicts, narration
+  mode); and a book whose m4b is in the library is brought home first.
+  - **The matching rule is `domain::book::diff_chapters`**, and it is a
+    heuristic, because chapter titles agree across sources while bodies
+    never do. The four source shapes (read from the 19 books in the store):
+    an older AO3 epub (`Title page, Chapter 1, ..., Notes, Work details`), a
+    newer one (`Preface, Chapter 1: ..., Afterword`), a FanFicFare epub
+    (`Title page, <title>, Chapter 1, ...`), and an AO3 HTML download
+    (`Summary, Chapter 1: ...`). Epub bodies include chapter notes that the
+    HTML extractor drops, and front matter differs in title and body. Two
+    chapters *correspond* if their titles or their bodies are equal. The
+    lists are *anchored* at the first corresponding pair within the first
+    three chapters of each (increasing `i + j`, then `i`), then walked, and
+    everything through the **last** corresponding pair is kept: a retitled
+    chapter in the middle must not drop everything after it. War Games is
+    the example: `Title page` against `Summary` doesn't correspond, so the
+    anchor lands at `Chapter 1`, the walk keeps through `Chapter 48`, and
+    only `Notes` and `Work details` are dropped (49 kept). The plan this
+    replaced (006) walked from position 0 and stopped at the first mismatch,
+    which refused War Games outright.
+  - **Kept chapters stay exactly as they are in the book**: title, text and
+    marks, and the book's title, author and source too. Only the tail is
+    replaced (`Book::replace_tail`). Taking the new source's text would
+    overwrite chapter renames, leave a kept chapter's text different from
+    what its audio says, and has no meaning for front matter that lines up
+    with nothing in the new source. It also keeps attribution spans in kept
+    chapters valid.
+  - **An update can be previewed.** `UpdateBook` takes `dry_run`; a dry run
+    reports what would happen and saves nothing, because applying trims
+    transcripts (which can't be undone) and the matching rule is a
+    heuristic. The report (`applied`, `kept`, `edited`, `dropped`, `added`,
+    `transcripts_trimmed`) reaches the UI as `report` on the job resource,
+    held in `adapter-http`'s `JobResults` in memory only; it is gone after a
+    restart.
+  - **`Transcript`'s `finalized` flag became a sealed prefix length.** The
+    first `sealed` segments are in the m4b and have no clips; fully sealed
+    is finalized. `mark_finalized` seals every segment, `seal_through` seals
+    a prefix, never backwards and never mid-chapter, so the boundary is
+    always a chapter boundary. Neither bumps `revision` (sealing changes no
+    audio). `replace_render` refuses a sealed segment (`Sealed`), and
+    `plan_regeneration` reports `RegenerateProblem::Sealed` per segment
+    instead of one whole-transcript `Finalized`. `truncate_from_chapter`
+    (an update that drops chapters) and `append` (an extension) are the only
+    ways segments come or go; `append` never continues a chapter. Stored
+    rows gained `sealed`; one saved before it loads as fully sealed if
+    `finalized`, else not at all.
+  - **A transcript's voicing is optional and inferred when absent.**
+    `Voicing { narrator, narration }` is recorded by `RunGenerateAudiobook`
+    (the *effective* narration, after the narrator-only fallback). A
+    required argument to `Transcript::new` would have touched 66 call sites,
+    so the field is optional: a transcript saved before voicing was recorded
+    infers the narrator from its first narrator segment's voice and
+    `NarratorOnly` or `Cast { UseNarrator }` (the one choice that can't fail
+    a later extension) from its speakers. `Transcript::generate_params`
+    gives the parameters that would generate it again.
+  - **`UpdateBook` re-detects speakers, and the order of its saves is the
+    design.** `gather_context` mirrors the attribution's own hash, so an
+    attribution never looks stale; that was safe while a book's chapters
+    never changed after extraction, and `segmentation::segment` slices
+    `body[span.range]`, so a span left over from before an update could
+    panic. An update of a book that has an attribution therefore re-runs
+    speaker detection on the updated book *before* anything is saved (the
+    whole book, not only the new chapters), and extending a cast transcript
+    re-validates its attribution against the book with `Attribution::new`,
+    restricted to the new chapters (so an unresolvable label in a chapter
+    nobody is narrating can't block the extension). Saves go: transcripts
+    (trimmed, their removed segments' clips deleted if not sealed, review
+    entries pruned), then the book, then the attribution, so a crash can't
+    leave a transcript pointing at text the book no longer has.
+  - **`M4bWriter::append` copies the base and encodes only what is new.**
+    It takes an `M4bBase { handle, chapters }`: the first `chapters` chapters
+    of the existing file are copied frame for frame (not re-encoded) and the
+    new clips are encoded after them. `adapter-media` reads the m4b's frame
+    table back (`mp4_read`) and writes the same layout as ever, starting
+    with the copied frames. Chapter *starts* come from the text track, not
+    the Nero `chpl` list, whose count byte and title length cap at 255; a
+    chapter's start frame is recovered exactly from its millisecond time as
+    `ceil(ms * rate / (1000 * 1024))`. Titles are not read from the file:
+    they come from the book. Existing audio at ~128 kbit/s and new parts at
+    48 kbit/s share one track, since both are AAC-LC 24 kHz mono; the
+    bitrate difference is not an error. The base file is closed before the
+    new file is renamed over it (Windows refuses otherwise), and a rename
+    refused with `PermissionDenied` is reported as `DestinationInUse`,
+    naming the file.
+  - **Finalizing a book whose audio is in the library brings it home,
+    appends, and puts it back, in the same job.** `RunFinalizeAudiobook`
+    retrieves the library's m4b to `FinalizedAudio::path`, appends locally,
+    saves the `FinalizedAudio` and the sealed transcript, then replaces the
+    library copy the way publishing's replace path does: delete the entry,
+    `remove` the old library copy, `upload` the new m4b to where
+    `plan_publication` puts it (the book's library work if linked, otherwise
+    its shelf location; the transcript's own entry is passed as `None`,
+    since it is the one being replaced), save the new entry, `discard` the
+    local copy. Removing before uploading lets the upload's rescan see both
+    changes. Nothing ever appends in place on the network share. A failed
+    re-upload fails the job with `LibraryNotUpdated`: the m4b is complete on
+    local disk, the book has no library entry, and "Send to library" is the
+    retry. This replaced plan 017's "out of the library until re-sent",
+    which the user found unintuitive; the audit page's button now reads
+    "Finalize and update library". Progress has one more unit (segments + 2)
+    for the library update. It acts on the recorded entry and the file, and
+    does not call `present`: it fails clearly if the file isn't there. A
+    failure after `retrieve` and before the library copy is removed leaves
+    the library's copy and entry as they were and a harmless extra local
+    copy, as `RunPublishAudiobook` documents. A fully sealed transcript
+    whose m4b is stale (an update that only removed chapters) is rebuilt by
+    cutting, with no clips.
+  - **Two job kinds, `UpdateBook` and `ExtendTranscript`**, each with a
+    `Start*`/`Run*` pair and a `JobQueue::enqueue_*` method, exposed as
+    `POST /jobs` kinds `update_book` (404 for an unknown book) and
+    `extend_transcript` (409 when the transcript already covers every
+    chapter). Transcript DTOs gained `sealed_segments` and `chapters`. The
+    web UI previews every update with a dry run before applying it, and the
+    audit page treats sealed segments, not whole transcripts, as read-only.
+    The audit page also doesn't offer Finalize while the book has chapters
+    the transcript doesn't cover: a Warning alert sends the user to the book
+    page to narrate them first. The UI is the only guard; the server still
+    accepts a finalize in that state.
+- **A book can be linked to a library work by hand.** Until now a
+  `LibraryLink` was only written by importing, so a book added by upload
+  whose ebook is also in the library would publish as a new work beside it
+  (War Games is the case: its ebook sits in `All's Fair/Vol 2 - War Games`
+  with no audio). `LinkLibraryWork` (book exists, `LibraryLink::new`
+  validates, `save_link` replaces any earlier link) and `GetLibraryLink` in
+  `app::use_cases::library`, over the existing `LibraryEntryRepository`: no
+  new port. `GET`/`PUT /books/{id}/library-link` (`{"work": "<id>"}`; 404 for
+  an unknown book or, on GET, no link; 400 for an empty work). The book
+  page's Extract panel shows the link and offers a picker over the library's
+  ebooks without audio, listing those titled like the book first. The work
+  id is opaque and is not verified against the library; the UI only offers
+  ids the library listed.
+
+- **Publishing drops the library's leftover record when audio moves.**
+  War Games' audio lived in its own Audiobookshelf item; after the book was
+  linked to its ebook's item and re-published, the m4b sat beside the ebook,
+  but the old item stayed, marked `isMissing`, and playing it failed with
+  "path not found". ABS never deletes a missing item itself. The cleanup is
+  a port method, `LibraryPublisher::moved(old, new)`, called by
+  `RunPublishAudiobook` and `RunFinalizeAudiobook` after a successful
+  `upload` that replaced a library copy. It has to be called after the
+  upload: `remove` runs first and deletes an emptied folder, so at that
+  point a move and an in-place replacement look the same, and an in-place
+  replacement must keep its item, since the listener's progress and
+  bookmarks live on its id. `adapter-audiobookshelf` does nothing when both
+  handles are in the same folder or the old folder still exists (an ebook
+  may be there); otherwise it deletes only an item ABS itself reports
+  missing at exactly the old folder, with `DELETE /api/items/{id}` and never
+  `hard`, so no file is touched. Best-effort: a failure leaves a stale
+  record, not lost audio. The failure path (`LibraryNotUpdated`) does not
+  call it, so a missing item can remain there. Items left missing by
+  earlier runs are not swept.
+
 ## Open questions
 
 1. Before finalize, a regenerated segment's old clip is orphaned on disk,
@@ -1679,10 +1930,9 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
    open: block structure (headings, lists, block quotes, scene breaks), which
    is dropped to plain paragraphs, and whether any engine should act on the
    marks (`adapter-tts-pockettts` reports no emphasis capability).
-9. Library links are only ever created by importing. Still open:
-   - A manual "this book is that library work" action, for a book added by
-     upload whose ebook is also in the library, and to repair a missing or
-     wrong link. Until then such a book publishes as a new work.
+9. Library links are created by importing or by hand (the book page).
+   Still open:
+   - No way to *remove* a link, in the API or the UI.
    - Showing where a publish will land (joins its library work, or creates a
      new one) before the user sends it.
    - Whether `upload` should return a work reference for a new placement
@@ -1704,3 +1954,20 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
     everything. `GET /books/{id}` returns every chapter body at once, which
     is megabytes for a long book; its callers that only need titles already
     use `/books/{id}/chapters`.
+11. The library check matches an item by folder, so an item folder moved or
+    renamed on the server reads as missing. Recording the server's item id
+    at publish would fix it, and is open question #9's third bullet. Also,
+    the books listing asks the server once per page, with no cache: a slow
+    server costs each page load up to the 5-second timeout.
+12. `diff_chapters` cannot see a chapter inserted (or removed) mid-book among
+    chapters titled only `Chapter N`: every title still lines up, so the
+    chapters after it are kept as if nothing moved. The dry run is the
+    safeguard; its `edited` list would show the shifted chapters.
+13. `GET /books` doesn't show "has new chapters" for a book whose transcript
+    covers fewer chapters than the book. That would need a stored
+    chapters-covered column per transcript, as the summary columns have.
+14. The inferred narrator of a transcript saved before voicing was recorded
+    is its first narrator segment's voice, which a per-segment voice
+    override could have changed. All 19 stored transcripts are narrator-only
+    with one voice, so none is affected today.
+

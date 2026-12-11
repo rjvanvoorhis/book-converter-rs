@@ -39,6 +39,8 @@ pub fn Audit() -> impl IntoView {
     // Series that contain this transcript's book; a choice is needed only
     // when there are two or more.
     let book_series = RwSignal::new(Vec::<Series>::new());
+    // How many chapters the transcript's book has now (0 until loaded).
+    let book_chapters = RwSignal::new(0_usize);
     let publish_series = RwSignal::new(String::new()); // chosen series id; "" = none yet
     let publish_pending = RwSignal::new(false);
     let publish_status = RwSignal::new(None::<(Tone, String)>);
@@ -71,6 +73,7 @@ pub fn Audit() -> impl IntoView {
                         transcript.set(Some(t));
                         match list_chapter_titles(&book).await {
                             Ok(list) => {
+                                book_chapters.set(list.len());
                                 titles.set(list.into_iter().map(|c| (c.index, c.title)).collect())
                             }
                             Err(e) => error.set(Some(e.to_string())),
@@ -171,13 +174,25 @@ pub fn Audit() -> impl IntoView {
     };
 
     let run_finalize = move |_| {
-        // Finalizing deletes every segment's audio; there is no undo.
-        let confirmed = window()
-            .confirm_with_message(
-                "Finalize this audiobook? Each segment's audio is deleted afterwards, \
-                 so segments can no longer be played, analyzed, or regenerated.",
-            )
-            .unwrap_or(false);
+        // Finalizing deletes the segments' audio; there is no undo.
+        let appending = transcript
+            .get_untracked()
+            .is_some_and(|t| t.sealed_segments > 0);
+        let in_library = finalized
+            .get_untracked()
+            .is_some_and(|f| f.library == LibraryState::InLibrary);
+        let message = if appending && in_library {
+            "Finalize the changes to this audiobook? \
+             The new chapters' segment audio is deleted afterwards. \
+             The copy in your library is replaced."
+        } else if appending {
+            "Finalize the changes to this audiobook? \
+             The new chapters' segment audio is deleted afterwards."
+        } else {
+            "Finalize this audiobook? Each segment's audio is deleted afterwards, \
+             so segments can no longer be played, analyzed, or regenerated."
+        };
+        let confirmed = window().confirm_with_message(message).unwrap_or(false);
         if !confirmed {
             return;
         }
@@ -328,7 +343,32 @@ pub fn Audit() -> impl IntoView {
             chapters.dedup();
 
             let revision = t.revision;
+            let sealed = t.sealed_segments;
+            // How many chapters of its book the transcript covers: the one
+            // after its last segment's.
+            let t_chapters = t
+                .segments
+                .last()
+                .map_or(0, |s| usize::try_from(s.chapter).unwrap_or(usize::MAX).saturating_add(1));
+            let book_href_base = format!("/books/{}", t.book);
+            // Every segment is in the m4b. Not the same as "has an m4b":
+            // new chapters can be narrated after a finalize.
             let is_final = t.finalized;
+            let m4b_stale = move || finalized.get().is_some_and(|f| f.revision != revision);
+            // Chapters the book has that this transcript doesn't narrate yet
+            // (none while the transcript has no segments).
+            let unnarrated = move || {
+                if t_chapters == 0 {
+                    0
+                } else {
+                    book_chapters.get().saturating_sub(t_chapters)
+                }
+            };
+            // Finalizing is withheld until they are narrated, but a finalize
+            // that is already running still shows.
+            let finalize_offered = move || {
+                finalize_pending.get() || (unnarrated() == 0 && (!is_final || m4b_stale()))
+            };
             view! {
                 <div class="page-header">
                     <div class="page-header-text">
@@ -398,7 +438,11 @@ pub fn Audit() -> impl IntoView {
                             .map(|s| view! { <Alert tone=Tone::Info message=s /> })
                     }}
                     <p class="hint">
-                        "Scans every rendered clip for dead air and noise artifacts, so you don't have to listen to all of them."
+                        {if sealed > 0 {
+                            "Scans the clips of the chapters not yet in the finished audiobook for dead air and noise artifacts."
+                        } else {
+                            "Scans every rendered clip for dead air and noise artifacts, so you don't have to listen to all of them."
+                        }}
                     </p>
                 </section>
                 })}
@@ -469,6 +513,15 @@ pub fn Audit() -> impl IntoView {
                                         LibraryState::NotInLibrary => {
                                             offered.then(|| action(false)).into_any()
                                         }
+                                        LibraryState::Missing => view! {
+                                            <LibraryBadge library=LibraryState::Missing />
+                                            {offered.then(|| action(false))}
+                                        }
+                                        .into_any(),
+                                        LibraryState::Unknown => {
+                                            view! { <LibraryBadge library=LibraryState::Unknown /> }
+                                                .into_any()
+                                        }
                                         other @ LibraryState::OtherTranscript { .. } => view! {
                                             <LibraryBadge library=other />
                                             {offered.then(|| action(true))}
@@ -502,26 +555,64 @@ pub fn Audit() -> impl IntoView {
                             .get()
                             .map(|s| view! { <Alert tone=Tone::Info message=s /> })
                     }}
-                    {if is_final {
-                        view! {
-                            <p class="hint">
-                                "Each segment's audio was deleted when this was finalized, so segments can no longer be played, analyzed, or regenerated. The text stays readable."
-                            </p>
-                        }
-                            .into_any()
-                    } else {
-                        view! {
-                            <p class="hint">
-                                "Finalizing builds the m4b, then deletes each segment's audio to save space. Fix any problem segments first — afterwards this book can't be edited."
-                            </p>
-                        }
-                            .into_any()
+                    {move || {
+                        let missing = unnarrated();
+                        (missing > 0).then(|| {
+                            let noun = if missing == 1 { "chapter" } else { "chapters" };
+                            let book_href = book_href_base.clone();
+                            view! {
+                                <Alert
+                                    tone=Tone::Warning
+                                    title="New chapters to narrate"
+                                    message=format!(
+                                        "This book has {missing} new {noun} this audiobook doesn't cover yet. Narrate them on the book page before finalizing."
+                                    )
+                                />
+                                <p>
+                                    <A href=book_href>
+                                        "Go to the book page"
+                                        <Icon glyph=Glyph::ArrowRight size=IconSize::Sm />
+                                    </A>
+                                </p>
+                            }
+                        })
                     }}
-                    // A finalized transcript has no clips left to build from,
-                    // so the button only exists until then. An m4b made
-                    // before finalizing deleted clips still gets the button:
+                    {move || {
+                        if unnarrated() > 0 {
+                            return None;
+                        }
+                        let text = if !is_final && sealed == 0 {
+                            "Finalizing builds the m4b, then deletes each segment's audio to save space. Fix any problem segments first — afterwards this book can't be edited."
+                        } else if !is_final {
+                            "Finalizing adds the new chapters to the existing m4b, then deletes their segment audio. Fix any problem segments first."
+                        } else if m4b_stale() {
+                            "This book was updated, and the m4b still holds chapters that were replaced. Finalizing cuts them out; nothing is re-encoded."
+                        } else {
+                            "Each segment's audio was deleted when this was finalized, so segments can no longer be played, analyzed, or regenerated. The text stays readable."
+                        };
+                        Some(view! { <p class="hint">{text}</p> })
+                    }}
+                    // The library notice and the button exist only while there
+                    // is something to finalize: unsealed segments, or an m4b
+                    // that still holds replaced chapters. An m4b made before
+                    // finalizing deleted clips still gets the button:
                     // finalizing it is what releases its clips.
-                    <Show when=move || finalize_pending.get() || !is_final>
+                    {move || {
+                        let offered = unnarrated() == 0 && (!is_final || m4b_stale());
+                        let in_library = finalized
+                            .get()
+                            .is_some_and(|f| f.library == LibraryState::InLibrary);
+                        (offered && in_library)
+                            .then(|| {
+                                view! {
+                                    <Alert
+                                        tone=Tone::Info
+                                        message="This audiobook is in your library. Finalizing updates the copy there."
+                                    />
+                                }
+                            })
+                    }}
+                    <Show when=finalize_offered>
                         <button
                             class="btn btn-primary"
                             on:click=run_finalize
@@ -534,6 +625,11 @@ pub fn Audit() -> impl IntoView {
                                         "Finalizing…"
                                     }
                                         .into_any()
+                                } else if finalized
+                                    .get()
+                                    .is_some_and(|f| f.library == LibraryState::InLibrary)
+                                {
+                                    view! { "Finalize and update library" }.into_any()
                                 } else {
                                     view! { "Finalize audiobook" }.into_any()
                                 }
@@ -545,8 +641,10 @@ pub fn Audit() -> impl IntoView {
                             && finalized
                                 .get()
                                 .is_some_and(|f| {
-                                    f.library != LibraryState::InLibrary && f.can_publish()
-                                        && f.revision == revision
+                                    !matches!(
+                                        f.library,
+                                        LibraryState::InLibrary | LibraryState::Unknown
+                                    ) && f.can_publish() && f.revision == revision
                                 });
                         needed
                             .then(|| {
@@ -619,6 +717,7 @@ pub fn Audit() -> impl IntoView {
                             .filter(|s| s.chapter == chapter)
                             .cloned()
                             .collect();
+                        let all_sealed = segs.iter().all(|s| s.id < sealed);
                         let findings_by_segment = findings_by_segment.clone();
                         let review_by_segment = review_by_segment.clone();
                         view! {
@@ -629,7 +728,7 @@ pub fn Audit() -> impl IntoView {
                                     title=Signal::derive(move || {
                                         titles.with(|m| m.get(&chapter).cloned().flatten())
                                     })
-                                    finalized=is_final
+                                    finalized=all_sealed
                                     error=error
                                     on_renamed=Callback::new(move |(index, title)| {
                                         titles.update(|m| {
@@ -650,6 +749,8 @@ pub fn Audit() -> impl IntoView {
                                             let show = move || !flagged_only.get() || has_findings;
                                             let clip = seg.render.clip.clone();
                                             let seg_id = seg.id;
+                                            // A sealed segment is in the m4b and its clip is gone.
+                                            let editable = seg_id >= sealed;
                                             let editing = RwSignal::new(false);
                                             let spoken = seg.spoken.clone();
                                             let editor_seg = StoredValue::new(seg.clone());
@@ -660,8 +761,7 @@ pub fn Audit() -> impl IntoView {
                                                         class:is-flagged=has_findings
                                                         class:is-pending=move || batch.with(|b| b.contains_key(&seg_id))
                                                     >
-                                                        // A finalized segment's clip is gone.
-                                                        {(!is_final).then(|| view! {
+                                                        {editable.then(|| view! {
                                                         <button
                                                             class="btn btn-icon btn-sm"
                                                             aria-label=format!("Play segment {seg_id}")
@@ -685,7 +785,7 @@ pub fn Audit() -> impl IntoView {
                                                                     <span>{text}</span>
                                                                 </div>
                                                             })}
-                                                            {(!is_final).then(|| view! {
+                                                            {editable.then(|| view! {
                                                                 {move || editing.get().then(|| view! {
                                                                     <SegmentEditor
                                                                         seg=editor_seg.get_value()
@@ -718,7 +818,7 @@ pub fn Audit() -> impl IntoView {
                                                         <span class="review-controls">
                                                             {status
                                                                 .map(|s| view! { <ReviewBadge status=s /> })}
-                                                            {(!is_final).then(|| view! {
+                                                            {editable.then(|| view! {
                                                             <button
                                                                 class="btn btn-ghost btn-icon btn-sm"
                                                                 aria-label=format!("Edit segment {seg_id}")

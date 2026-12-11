@@ -153,7 +153,9 @@ async fn an_overview_carries_stored_counts_and_every_pipeline_fact() {
     assert_eq!(busy_row.chapters, 2);
     assert_eq!(busy_row.words, 7);
     assert!(busy_row.speakers_detected);
-    assert_eq!(busy_row.in_library, Some(edited.id()));
+    let claim = busy_row.library_claim.as_ref().unwrap();
+    assert_eq!(claim.transcript, edited.id());
+    assert_eq!(claim.handle, "lib/a.m4b");
     assert_eq!(busy_row.library_work.as_deref(), Some("work-7"));
     let mut transcripts = busy_row.transcripts.clone();
     transcripts.sort_by_key(|t| t.summary.id);
@@ -169,7 +171,7 @@ async fn an_overview_carries_stored_counts_and_every_pipeline_fact() {
     assert_eq!((plain_row.chapters, plain_row.words), (1, 3));
     assert!(!plain_row.speakers_detected);
     assert!(plain_row.transcripts.is_empty());
-    assert_eq!(plain_row.in_library, None);
+    assert_eq!(plain_row.library_claim, None);
     assert_eq!(plain_row.library_work, None);
 }
 

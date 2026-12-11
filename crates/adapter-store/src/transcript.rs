@@ -6,12 +6,14 @@
 //! parses a segment of a transcript it isn't returning.
 
 use app::ports::persistence::{TranscriptRepository, TranscriptRepositoryError, TranscriptSummary};
+use domain::casting::UncastPolicy;
 use domain::duration::Millis;
+use domain::generation::Narration;
 use domain::ids::{
     BookId, ChapterIdx, ClipRef, DictId, EngineId, SegmentId, SpeakerId, TranscriptId, VoiceId,
 };
 use domain::pronunciation::Ipa;
-use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript};
+use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript, Voicing};
 use domain::utterances::{IpaSpan, Utterance};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -206,6 +208,52 @@ fn rebuild_segment(row: SegmentRow) -> Result<Segment, TranscriptRepositoryError
 }
 
 #[derive(Serialize, Deserialize)]
+enum NarrationRow {
+    NarratorOnly,
+    Cast { uncast: UncastPolicyRow },
+}
+
+#[derive(Serialize, Deserialize)]
+enum UncastPolicyRow {
+    Reject,
+    UseNarrator,
+}
+
+impl From<Narration> for NarrationRow {
+    fn from(narration: Narration) -> Self {
+        match narration {
+            Narration::NarratorOnly => Self::NarratorOnly,
+            Narration::Cast { uncast } => Self::Cast {
+                uncast: match uncast {
+                    UncastPolicy::Reject => UncastPolicyRow::Reject,
+                    UncastPolicy::UseNarrator => UncastPolicyRow::UseNarrator,
+                },
+            },
+        }
+    }
+}
+
+impl From<NarrationRow> for Narration {
+    fn from(row: NarrationRow) -> Self {
+        match row {
+            NarrationRow::NarratorOnly => Self::NarratorOnly,
+            NarrationRow::Cast { uncast } => Self::Cast {
+                uncast: match uncast {
+                    UncastPolicyRow::Reject => UncastPolicy::Reject,
+                    UncastPolicyRow::UseNarrator => UncastPolicy::UseNarrator,
+                },
+            },
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct VoicingRow {
+    narrator: String,
+    narration: NarrationRow,
+}
+
+#[derive(Serialize, Deserialize)]
 struct TranscriptRow {
     id: String,
     book: String,
@@ -217,6 +265,15 @@ struct TranscriptRow {
     /// all still editable.
     #[serde(default)]
     finalized: bool,
+    /// What the transcript was generated with. Absent from rows saved
+    /// before it was recorded; the domain infers it then.
+    #[serde(default)]
+    voicing: Option<VoicingRow>,
+    /// How many leading segments are sealed into the m4b. Absent from rows
+    /// saved before sealing was partial: those were fully sealed if
+    /// `finalized`, and not at all otherwise.
+    #[serde(default)]
+    sealed: Option<usize>,
 }
 
 impl From<&Transcript> for TranscriptRow {
@@ -229,6 +286,11 @@ impl From<&Transcript> for TranscriptRow {
             segments: transcript.segments().iter().map(SegmentRow::from).collect(),
             revision: transcript.revision(),
             finalized: transcript.is_finalized(),
+            voicing: transcript.recorded_voicing().map(|voicing| VoicingRow {
+                narrator: voicing.narrator.as_str().to_owned(),
+                narration: voicing.narration.into(),
+            }),
+            sealed: Some(transcript.sealed_len()),
         }
     }
 }
@@ -247,11 +309,17 @@ fn rebuild(row: TranscriptRow) -> Result<Transcript, TranscriptRepositoryError> 
         .into_iter()
         .map(rebuild_segment)
         .collect::<Result<Vec<_>, _>>()?;
+    let len = segments.len();
     let mut transcript =
         Transcript::from_stored(id, book, engine, dicts, segments, row.revision).map_err(err)?;
-    if row.finalized {
-        transcript.mark_finalized();
+    if let Some(voicing) = row.voicing {
+        transcript = transcript.with_voicing(Voicing {
+            narrator: VoiceId::parse(voicing.narrator).map_err(err)?,
+            narration: voicing.narration.into(),
+        });
     }
+    let sealed = row.sealed.unwrap_or(if row.finalized { len } else { 0 });
+    transcript.seal_through(sealed).map_err(err)?;
     Ok(transcript)
 }
 

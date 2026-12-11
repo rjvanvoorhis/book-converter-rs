@@ -25,8 +25,111 @@ pub struct Job {
     pub created_ms: Option<u64>,
     #[serde(default)]
     pub finished_ms: Option<u64>,
+    /// What an `update_book` job found or did; absent for other kinds.
+    #[serde(default)]
+    pub report: Option<UpdateReport>,
     #[serde(rename = "_links")]
     pub links: Vec<Link>,
+}
+
+/// One chapter named in an [`UpdateReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ChapterRef {
+    pub index: u32,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+impl ChapterRef {
+    /// The chapter's title, or "Chapter N" (1-based) if it has none.
+    #[must_use]
+    pub fn label(&self) -> String {
+        self.title
+            .clone()
+            .unwrap_or_else(|| format!("Chapter {}", self.index + 1))
+    }
+}
+
+/// What an `update_book` job found, or did.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
+pub struct UpdateReport {
+    pub applied: bool,
+    pub kept: u32,
+    pub edited: Vec<ChapterRef>,
+    pub dropped: Vec<ChapterRef>,
+    pub added: Vec<ChapterRef>,
+    pub transcripts_trimmed: u32,
+}
+
+/// "chapter" or "chapters" for `n`.
+fn chapters_word(n: usize) -> &'static str {
+    if n == 1 {
+        "chapter"
+    } else {
+        "chapters"
+    }
+}
+
+/// The labels joined with ", ", at most five, then "and N more".
+fn names(list: &[ChapterRef]) -> String {
+    const SHOWN: usize = 5;
+    let mut out = list
+        .iter()
+        .take(SHOWN)
+        .map(ChapterRef::label)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if list.len() > SHOWN {
+        out.push_str(&format!(" and {} more", list.len() - SHOWN));
+    }
+    out
+}
+
+impl UpdateReport {
+    /// Whether the update changes anything.
+    #[must_use]
+    pub fn changes_anything(&self) -> bool {
+        !self.added.is_empty() || !self.dropped.is_empty()
+    }
+
+    /// One sentence per thing the update does, for an alert.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        if !self.changes_anything() {
+            return "This copy has no new chapters.".to_owned();
+        }
+        let mut parts = Vec::new();
+        if !self.added.is_empty() {
+            parts.push(format!(
+                "Adds {} {}: {}.",
+                self.added.len(),
+                chapters_word(self.added.len()),
+                names(&self.added)
+            ));
+        }
+        if !self.dropped.is_empty() {
+            parts.push(format!(
+                "Replaces {} {} that were already narrated: {}.",
+                self.dropped.len(),
+                chapters_word(self.dropped.len()),
+                names(&self.dropped)
+            ));
+        }
+        if !self.edited.is_empty() {
+            parts.push(format!(
+                "{} earlier {} differ in this copy; their text and audio stay as they are.",
+                self.edited.len(),
+                chapters_word(self.edited.len())
+            ));
+        }
+        parts.push(format!(
+            "Keeps the first {} {} unchanged.",
+            self.kept,
+            chapters_word(self.kept as usize)
+        ));
+        parts.join(" ")
+    }
 }
 
 impl Job {
@@ -174,6 +277,14 @@ pub enum CreateJob {
     RegenerateSegments {
         transcript: String,
         segments: Vec<RegenerateSegment>,
+    },
+    UpdateBook {
+        book: String,
+        source: ExtractionSource,
+        dry_run: bool,
+    },
+    ExtendTranscript {
+        transcript: String,
     },
 }
 

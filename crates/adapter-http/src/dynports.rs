@@ -60,8 +60,8 @@ use app::ports::{
         LibraryCatalog, LibraryCatalogError, LibraryEbook, LibraryPublisher, LibraryPublisherError,
     },
     media::{
-        AudioProcessor, AudioProcessorError, ClipStore, ClipStoreError, M4bWriter, M4bWriterError,
-        MuxClip, MuxProgress, VoiceSampleStore, VoiceSampleStoreError,
+        AudioProcessor, AudioProcessorError, ClipStore, ClipStoreError, M4bBase, M4bWriter,
+        M4bWriterError, MuxClip, MuxProgress, VoiceSampleStore, VoiceSampleStoreError,
     },
     persistence::{
         AnalysisRepository, AnalysisRepositoryError, AttributionRepository,
@@ -743,6 +743,15 @@ pub trait DynM4bWriter: Send + Sync {
         clips: &[MuxClip],
         progress: &dyn MuxProgress,
     ) -> Result<Option<String>, M4bWriterError>;
+
+    async fn append_m4b(
+        &self,
+        transcript: TranscriptId,
+        base: &M4bBase,
+        spec: &M4bSpec,
+        clips: &[MuxClip],
+        progress: &dyn MuxProgress,
+    ) -> Result<Option<String>, M4bWriterError>;
 }
 
 #[async_trait]
@@ -755,6 +764,17 @@ impl<T: M4bWriter + Send + Sync> DynM4bWriter for T {
         progress: &dyn MuxProgress,
     ) -> Result<Option<String>, M4bWriterError> {
         M4bWriter::write(self, transcript, spec, clips, progress).await
+    }
+
+    async fn append_m4b(
+        &self,
+        transcript: TranscriptId,
+        base: &M4bBase,
+        spec: &M4bSpec,
+        clips: &[MuxClip],
+        progress: &dyn MuxProgress,
+    ) -> Result<Option<String>, M4bWriterError> {
+        M4bWriter::append(self, transcript, base, spec, clips, progress).await
     }
 }
 
@@ -772,6 +792,19 @@ impl M4bWriter for M4bWriterHandle {
         progress: &dyn MuxProgress,
     ) -> Result<Option<String>, M4bWriterError> {
         self.0.write_m4b(transcript, spec, clips, progress).await
+    }
+
+    async fn append(
+        &self,
+        transcript: TranscriptId,
+        base: &M4bBase,
+        spec: &M4bSpec,
+        clips: &[MuxClip],
+        progress: &dyn MuxProgress,
+    ) -> Result<Option<String>, M4bWriterError> {
+        self.0
+            .append_m4b(transcript, base, spec, clips, progress)
+            .await
     }
 }
 
@@ -816,6 +849,11 @@ pub trait DynLibraryPublisher: Send + Sync {
     ) -> Result<(), LibraryPublisherError>;
     async fn remove_from_library(&self, published: &str) -> Result<(), LibraryPublisherError>;
     async fn discard_audio(&self, audio: &str) -> Result<(), LibraryPublisherError>;
+    async fn library_presence(
+        &self,
+        published: &[String],
+    ) -> Result<Vec<bool>, LibraryPublisherError>;
+    async fn moved_in_library(&self, old: &str, new: &str) -> Result<(), LibraryPublisherError>;
 }
 
 #[async_trait]
@@ -849,6 +887,17 @@ impl<T: LibraryPublisher + Send + Sync> DynLibraryPublisher for T {
 
     async fn discard_audio(&self, audio: &str) -> Result<(), LibraryPublisherError> {
         LibraryPublisher::discard(self, audio).await
+    }
+
+    async fn library_presence(
+        &self,
+        published: &[String],
+    ) -> Result<Vec<bool>, LibraryPublisherError> {
+        LibraryPublisher::present(self, published).await
+    }
+
+    async fn moved_in_library(&self, old: &str, new: &str) -> Result<(), LibraryPublisherError> {
+        LibraryPublisher::moved(self, old, new).await
     }
 }
 
@@ -884,6 +933,14 @@ impl LibraryPublisher for LibraryPublisherHandle {
 
     async fn discard(&self, audio: &str) -> Result<(), LibraryPublisherError> {
         self.0.discard_audio(audio).await
+    }
+
+    async fn present(&self, published: &[String]) -> Result<Vec<bool>, LibraryPublisherError> {
+        self.0.library_presence(published).await
+    }
+
+    async fn moved(&self, old: &str, new: &str) -> Result<(), LibraryPublisherError> {
+        self.0.moved_in_library(old, new).await
     }
 }
 

@@ -1,7 +1,10 @@
 //! `StartGenerateAudiobook` / `RunGenerateAudiobook`: the centerpiece job.
 //! Preflights with `plan_generation`, splits the book with `segment()`,
 //! renders segments concurrently via `TtsEngine`, persists clips through
-//! `ClipStore`, and builds the resulting `Transcript`.
+//! `ClipStore`, and builds the resulting `Transcript`. A transcript that
+//! covers only the first chapters of its book can be extended
+//! ([`StartExtendTranscript`] / [`RunGenerateAudiobook::extend`]): the new
+//! chapters are narrated with the settings it was generated with.
 //!
 //! Segments are rendered with up to `N` [`TtsEngine::render`] calls in
 //! flight at once, where `N` is the engine's own reported
@@ -21,14 +24,14 @@
 use std::{num::NonZeroUsize, sync::Arc};
 
 use domain::{
-    attribution::{Attribution, ContentHash},
+    attribution::{Attribution, AttributionError, ContentHash},
     book::Book,
     generation::{self, GenerateParams, GenerationContext, Narration, Plan, Problem},
     ids::{BookId, ChapterIdx, EngineId, JobId, SegmentId, TranscriptId, VoiceId},
     job::{Job, JobError, JobKind, JobState, Progress, ProgressError},
     markup::Marks,
     segmentation::{SegmentDraft, SegmentLimits, segment},
-    transcript::{Rendered, Segment, SpeakerRef, Transcript, TranscriptError},
+    transcript::{Rendered, Segment, SpeakerRef, Transcript, TranscriptError, Voicing},
     utterances::Utterance,
 };
 use futures_util::{StreamExt, stream};
@@ -320,6 +323,165 @@ where
     }
 }
 
+/// Errors returned by [`StartExtendTranscript::run`].
+#[derive(Debug, thiserror::Error)]
+pub enum StartExtendTranscriptError {
+    /// No transcript has the given id.
+    #[error("no such transcript: {0}")]
+    TranscriptNotFound(TranscriptId),
+    /// The transcript's book no longer exists.
+    #[error("no such book: {0}")]
+    BookNotFound(BookId),
+    /// The transcript already covers every chapter of its book.
+    #[error("transcript {0} already covers every chapter of its book")]
+    NothingToAppend(TranscriptId),
+    /// The transcript repository failed to read the transcript.
+    #[error(transparent)]
+    Transcripts(#[from] TranscriptRepositoryError),
+    /// The book repository failed to read the book.
+    #[error(transparent)]
+    Books(#[from] BookRepositoryError),
+    /// The job repository failed to persist the new job.
+    #[error(transparent)]
+    Jobs(#[from] JobRepositoryError),
+    /// The queue failed to enqueue the request.
+    #[error(transparent)]
+    Queue(#[from] JobQueueError),
+}
+
+/// Preflights, persists, and enqueues an `ExtendTranscript` job.
+pub struct StartExtendTranscript<T, B, J, Q, I> {
+    transcripts: T,
+    books: B,
+    jobs: J,
+    queue: Q,
+    ids: I,
+}
+
+impl<T, B, J, Q, I> StartExtendTranscript<T, B, J, Q, I>
+where
+    T: TranscriptRepository,
+    B: BookRepository,
+    J: JobRepository,
+    Q: JobQueue,
+    I: IdGenerator,
+{
+    /// Creates the use case over `transcripts`, `books`, `jobs`, `queue` and
+    /// `ids`.
+    pub const fn new(transcripts: T, books: B, jobs: J, queue: Q, ids: I) -> Self {
+        Self {
+            transcripts,
+            books,
+            jobs,
+            queue,
+            ids,
+        }
+    }
+
+    /// Checks that `transcript` exists and its book has chapters it doesn't
+    /// cover yet, then mints a [`JobId`], persists a queued [`Job`] of kind
+    /// [`JobKind::ExtendTranscript`], and enqueues it. Nothing is persisted
+    /// on error.
+    ///
+    /// # Errors
+    /// See [`StartExtendTranscriptError`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::book::{Book, BookSource, Chapter};
+    /// use domain::duration::Millis;
+    /// use domain::ids::{ChapterIdx, ClipRef, EngineId, SegmentId, VoiceId};
+    /// use domain::job::{JobKind, JobState};
+    /// use domain::markup::Marks;
+    /// use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript};
+    /// use domain::utterances::Utterance;
+    /// use app::ports::jobs::JobRepository;
+    /// use app::ports::system::IdGenerator;
+    /// use app::testing::{
+    ///     InMemoryBookRepository, InMemoryJobQueue, InMemoryJobRepository,
+    ///     InMemoryTranscriptRepository, SequentialIds,
+    /// };
+    /// use app::use_cases::jobs::generate_audiobook::StartExtendTranscript;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let books = InMemoryBookRepository::default();
+    /// let transcripts = InMemoryTranscriptRepository::default();
+    /// let jobs = InMemoryJobRepository::default();
+    /// let queue = InMemoryJobQueue::default();
+    /// let ids = SequentialIds::default();
+    ///
+    /// let book_id = ids.new_book_id();
+    /// books.seed(Book::new(
+    ///     book_id,
+    ///     "Title",
+    ///     "Author",
+    ///     BookSource::Epub,
+    ///     vec![
+    ///         Chapter::new(None, "Once upon a time.".to_owned())?,
+    ///         Chapter::new(None, "The end.".to_owned())?,
+    ///     ],
+    /// )?);
+    /// let transcript_id = ids.new_transcript_id();
+    /// transcripts.seed(Transcript::new(
+    ///     transcript_id,
+    ///     book_id,
+    ///     EngineId::parse("azure-tts")?,
+    ///     vec![],
+    ///     vec![Segment {
+    ///         id: SegmentId::new(0),
+    ///         chapter: ChapterIdx::new(0),
+    ///         speaker: SpeakerRef::Narrator,
+    ///         text: "Once upon a time.".to_owned(),
+    ///         marks: Marks::none(),
+    ///         spoken: None,
+    ///         render: Rendered {
+    ///             voice: VoiceId::parse("en-US-Jenny")?,
+    ///             utterance: Utterance::plain("Once upon a time."),
+    ///             clip: ClipRef::from_uuid(uuid::Uuid::nil()),
+    ///             duration: Millis::new(1000),
+    ///         },
+    ///     }],
+    /// )?);
+    ///
+    /// let job_id = StartExtendTranscript::new(&transcripts, &books, &jobs, &queue, &ids)
+    ///     .run(transcript_id)
+    ///     .await?;
+    ///
+    /// let job = jobs.get(job_id).await?.unwrap();
+    /// assert_eq!(job.kind(), JobKind::ExtendTranscript);
+    /// assert_eq!(job.state(), &JobState::Queued);
+    /// assert_eq!(queue.extend_transcript_transcript(job_id), Some(transcript_id));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn run(&self, transcript: TranscriptId) -> Result<JobId, StartExtendTranscriptError> {
+        let found = self
+            .transcripts
+            .get(transcript)
+            .await?
+            .ok_or(StartExtendTranscriptError::TranscriptNotFound(transcript))?;
+        let book = self
+            .books
+            .get(found.book())
+            .await?
+            .ok_or(StartExtendTranscriptError::BookNotFound(found.book()))?;
+        if usize::try_from(found.next_chapter().get()).unwrap_or(usize::MAX)
+            >= book.chapters().len()
+        {
+            return Err(StartExtendTranscriptError::NothingToAppend(transcript));
+        }
+
+        let id = self.ids.new_job_id();
+        self.jobs
+            .save(&Job::new(id, JobKind::ExtendTranscript))
+            .await?;
+        self.queue.enqueue_extend_transcript(id, transcript).await?;
+        Ok(id)
+    }
+}
+
 /// Errors returned by [`RunGenerateAudiobook::run`].
 #[derive(Debug, thiserror::Error)]
 pub enum RunGenerateAudiobookError {
@@ -366,6 +528,18 @@ pub enum RunGenerateAudiobookError {
     /// The transcript repository failed to persist the finished transcript.
     #[error(transparent)]
     Transcripts(#[from] TranscriptRepositoryError),
+    /// No transcript has the given id.
+    #[error("no such transcript: {0}")]
+    TranscriptNotFound(TranscriptId),
+    /// The transcript already covers every chapter of its book.
+    #[error("transcript {0} already covers every chapter of its book")]
+    NothingToAppend(TranscriptId),
+    /// The transcript changed while its new chapters were being narrated.
+    #[error("transcript {0} changed while new chapters were being narrated")]
+    TranscriptChanged(TranscriptId),
+    /// The book's attribution no longer fits its chapters.
+    #[error(transparent)]
+    Attribution(#[from] AttributionError),
 }
 
 /// Builds an attribution-free [`Attribution`] over `book`'s current
@@ -662,7 +836,7 @@ where
 
         let prepared = Self::prepare_segments(drafts, &plan, &ctx)?;
         let Some(segments) = self
-            .render_segments(job, job_id, &engine, prepared, total)
+            .render_segments(job, job_id, &engine, prepared, total, 0)
             .await?
         else {
             return Ok(None);
@@ -675,10 +849,273 @@ where
             plan.engine().clone(),
             params.dicts.clone(),
             segments,
-        )?;
+        )?
+        .with_voicing(Voicing {
+            narrator: plan.narrator().clone(),
+            narration: *plan.narration(),
+        });
         self.transcripts.save(&transcript).await?;
 
         Ok(Some(transcript_id))
+    }
+
+    /// Runs the `job` previously queued by [`StartExtendTranscript`]:
+    /// narrates the chapters of `transcript`'s book that it doesn't cover
+    /// yet, with the settings it was generated with
+    /// ([`Transcript::generate_params`]), and appends them. Returns how many
+    /// segments were appended, or `Ok(None)` if the job was cancelled out
+    /// from under the run (its state is then left as `CancelJob` set it).
+    ///
+    /// A pronunciation dict deleted since the transcript was generated is
+    /// skipped, as `RegenerateSegments` does. A cast transcript's
+    /// attribution is restricted to the new chapters and re-validated
+    /// against the book's current chapters, so one that no longer fits them
+    /// is an error rather than a panic while segmenting.
+    ///
+    /// # Errors
+    /// See [`RunGenerateAudiobookError`]. On any error after the job starts
+    /// running, `job` is transitioned to [`JobState::Failed`] with the
+    /// error's message before it's returned.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::BTreeSet;
+    /// use std::num::NonZeroUsize;
+    /// use std::sync::Arc;
+    /// use domain::book::{Book, BookSource, Chapter};
+    /// use domain::duration::Millis;
+    /// use domain::ids::{ChapterIdx, ClipRef, EngineId, SegmentId, VoiceId};
+    /// use domain::job::{Job, JobKind, JobState};
+    /// use domain::markup::Marks;
+    /// use domain::segmentation::SegmentLimits;
+    /// use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript, Voicing};
+    /// use domain::utterances::Utterance;
+    /// use app::ports::engine::{EngineRegistry, VoiceCatalog};
+    /// use app::ports::jobs::JobRepository;
+    /// use app::ports::persistence::TranscriptRepository;
+    /// use app::ports::system::IdGenerator;
+    /// use app::testing::{
+    ///     FakeTtsEngine, InMemoryAttributionRepository, InMemoryBookRepository,
+    ///     InMemoryCastingRepository, InMemoryClipStore, InMemoryEngineRegistry,
+    ///     InMemoryJobRepository, InMemoryPronunciationDictRepository, InMemorySpeakerRepository,
+    ///     InMemoryTranscriptRepository, InMemoryVoiceCatalog, SequentialIds,
+    /// };
+    /// use app::use_cases::jobs::generate_audiobook::RunGenerateAudiobook;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let books = InMemoryBookRepository::default();
+    /// let attributions = InMemoryAttributionRepository::default();
+    /// let castings = InMemoryCastingRepository::default();
+    /// let speakers = InMemorySpeakerRepository::default();
+    /// let dicts = InMemoryPronunciationDictRepository::default();
+    /// let engines = InMemoryEngineRegistry::default();
+    /// let voices = InMemoryVoiceCatalog::default();
+    /// let clips = InMemoryClipStore::default();
+    /// let transcripts = InMemoryTranscriptRepository::default();
+    /// let jobs = InMemoryJobRepository::default();
+    /// let ids = SequentialIds::default();
+    ///
+    /// // A book of two chapters, of which the transcript covers only the first.
+    /// let book_id = ids.new_book_id();
+    /// books.seed(Book::new(
+    ///     book_id,
+    ///     "Title",
+    ///     "Author",
+    ///     BookSource::Epub,
+    ///     vec![
+    ///         Chapter::new(Some("One"), "Once upon a time.".to_owned())?,
+    ///         Chapter::new(Some("Two"), "The end.".to_owned())?,
+    ///     ],
+    /// )?);
+    ///
+    /// let engine_id = EngineId::parse("azure-tts")?;
+    /// let jenny = VoiceId::parse("en-US-Jenny")?;
+    /// engines.register(engine_id.clone(), Arc::new(FakeTtsEngine::new(BTreeSet::new(), vec![jenny.clone()])));
+    /// voices.store(engine_id.clone(), vec![jenny.clone()]).await?;
+    ///
+    /// let transcript_id = ids.new_transcript_id();
+    /// let mut transcript = Transcript::new(
+    ///     transcript_id,
+    ///     book_id,
+    ///     engine_id,
+    ///     vec![],
+    ///     vec![Segment {
+    ///         id: SegmentId::new(0),
+    ///         chapter: ChapterIdx::new(0),
+    ///         speaker: SpeakerRef::Narrator,
+    ///         text: "Once upon a time.".to_owned(),
+    ///         marks: Marks::none(),
+    ///         spoken: None,
+    ///         render: Rendered {
+    ///             voice: jenny.clone(),
+    ///             utterance: Utterance::plain("Once upon a time."),
+    ///             clip: ClipRef::from_uuid(uuid::Uuid::nil()),
+    ///             duration: Millis::new(1000),
+    ///         },
+    ///     }],
+    /// )?
+    /// .with_voicing(Voicing::narrator_only(jenny.clone()));
+    /// transcript.mark_finalized();
+    /// transcripts.seed(transcript);
+    ///
+    /// let job_id = ids.new_job_id();
+    /// jobs.save(&Job::new(job_id, JobKind::ExtendTranscript)).await?;
+    ///
+    /// let appended = RunGenerateAudiobook::new(&books, &attributions, &castings, &speakers, &dicts, &engines, &voices, &clips, &transcripts, &jobs, &ids, SegmentLimits { target_chars: 500 }, NonZeroUsize::new(4).unwrap())
+    ///     .extend(job_id, transcript_id)
+    ///     .await?;
+    /// assert_eq!(appended, Some(1));
+    ///
+    /// let transcript = transcripts.get(transcript_id).await?.unwrap();
+    /// assert_eq!(transcript.segments().len(), 2);
+    /// assert_eq!(transcript.segments()[1].id, SegmentId::new(1));
+    /// assert_eq!(transcript.segments()[1].chapter, ChapterIdx::new(1));
+    /// assert_eq!(transcript.segments()[1].render.voice, jenny);
+    /// assert_eq!(transcript.sealed_len(), 1);
+    /// assert_eq!(transcript.revision(), 1);
+    /// assert_eq!(jobs.get(job_id).await?.unwrap().state(), &JobState::Succeeded);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn extend(
+        &self,
+        job_id: JobId,
+        transcript: TranscriptId,
+    ) -> Result<Option<usize>, RunGenerateAudiobookError> {
+        let mut job = self
+            .jobs
+            .get(job_id)
+            .await?
+            .ok_or(RunGenerateAudiobookError::JobNotFound(job_id))?;
+        job.start()?;
+        self.jobs.save(&job).await?;
+
+        let result = self.extend_transcript(&mut job, job_id, transcript).await;
+
+        match &result {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                job.succeed()?;
+                self.jobs.save(&job).await?;
+            }
+            Err(error) => {
+                job.fail(error.to_string())?;
+                self.jobs.save(&job).await?;
+            }
+        }
+
+        result
+    }
+
+    async fn extend_transcript(
+        &self,
+        job: &mut Job,
+        job_id: JobId,
+        id: TranscriptId,
+    ) -> Result<Option<usize>, RunGenerateAudiobookError> {
+        let transcript = self
+            .transcripts
+            .get(id)
+            .await?
+            .ok_or(RunGenerateAudiobookError::TranscriptNotFound(id))?;
+        let mut params = transcript.generate_params();
+        let (book, mut ctx) = gather_context(
+            &params,
+            &self.books,
+            &self.attributions,
+            &self.castings,
+            &self.speakers,
+            &self.dicts,
+            &self.engines,
+            &self.voices,
+        )
+        .await?;
+        // A dict deleted since generation is skipped, as RegenerateSegments does.
+        params.dicts.retain(|d| ctx.dicts.contains_key(d));
+
+        let first_new = transcript.next_chapter();
+        if usize::try_from(first_new.get()).unwrap_or(usize::MAX) >= book.chapters().len() {
+            return Err(RunGenerateAudiobookError::NothingToAppend(id));
+        }
+
+        let attribution = match params.narration {
+            Narration::Cast { .. } => {
+                let full = ctx
+                    .attribution
+                    .as_ref()
+                    .ok_or(RunGenerateAudiobookError::AttributionMissing(book.id()))?;
+                let spans = full
+                    .spans()
+                    .iter()
+                    .filter(|s| s.chapter >= first_new)
+                    .cloned()
+                    .collect();
+                // Re-validated against the book's current chapters: an
+                // attribution that no longer fits them errors here instead of
+                // panicking in `segment`.
+                let restricted = Attribution::new(
+                    book.id(),
+                    book.chapters(),
+                    full.content_hash().clone(),
+                    spans,
+                )?;
+                ctx.content_hash = restricted.content_hash().clone();
+                ctx.attribution = Some(restricted.clone());
+                restricted
+            }
+            Narration::NarratorOnly => narrator_only_attribution(&book),
+        };
+
+        let plan: Plan =
+            generation::plan_generation(&params, &ctx).map_err(RunGenerateAudiobookError::Plan)?;
+        let drafts: Vec<_> = segment(&book, &attribution, self.limits)
+            .into_iter()
+            .filter(|d| d.chapter >= first_new)
+            .collect();
+        let total =
+            u32::try_from(drafts.len()).expect("a book has far fewer than u32::MAX segments");
+        let Some(started) = self
+            .advance_progress(job_id, Progress::new(0, total)?)
+            .await?
+        else {
+            return Ok(None);
+        };
+        *job = started;
+
+        let engine = self
+            .engines
+            .get(plan.engine())
+            .ok_or_else(|| RunGenerateAudiobookError::UnknownEngine(plan.engine().clone()))?;
+
+        let prepared = Self::prepare_segments(drafts, &plan, &ctx)?;
+        let Some(segments) = self
+            .render_segments(
+                job,
+                job_id,
+                &engine,
+                prepared,
+                total,
+                transcript.segments().len(),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+
+        let mut current = self
+            .transcripts
+            .get(id)
+            .await?
+            .ok_or(RunGenerateAudiobookError::TranscriptNotFound(id))?;
+        if current.revision() != transcript.revision() {
+            return Err(RunGenerateAudiobookError::TranscriptChanged(id));
+        }
+        let appended = segments.len();
+        current.append(segments)?;
+        self.transcripts.save(&current).await?;
+        Ok(Some(appended))
     }
 
     /// Resolves each draft's speaker and applies pronunciation — the pure
@@ -729,6 +1166,7 @@ where
         engine: &Arc<dyn TtsEngine>,
         prepared: Vec<PreparedSegment>,
         total: u32,
+        first_id: usize,
     ) -> Result<Option<Vec<Segment>>, RunGenerateAudiobookError> {
         // Bound fan-out by what the engine says it can usefully do right
         // now, falling back to this use case's own configured default when
@@ -754,7 +1192,7 @@ where
                         index,
                         Segment {
                             id: SegmentId::new(
-                                u32::try_from(index)
+                                u32::try_from(first_id + index)
                                     .expect("a book has far fewer than u32::MAX segments"),
                             ),
                             chapter: item.chapter,
@@ -1431,5 +1869,318 @@ mod tests {
             vec![0, 1, 2, 3, 4, 5],
             "expected out-of-order completion, proving renders actually overlapped"
         );
+    }
+
+    /// Everything an `ExtendTranscript` test needs: a two-chapter book, an
+    /// engine with the narrator's voice, and a sealed transcript that covers
+    /// chapter 0 only.
+    struct ExtendWorld {
+        books: InMemoryBookRepository,
+        attributions: InMemoryAttributionRepository,
+        castings: InMemoryCastingRepository,
+        speakers: InMemorySpeakerRepository,
+        dicts: InMemoryPronunciationDictRepository,
+        engines: InMemoryEngineRegistry,
+        voices: InMemoryVoiceCatalog,
+        clips: InMemoryClipStore,
+        transcripts: InMemoryTranscriptRepository,
+        jobs: InMemoryJobRepository,
+        ids: SequentialIds,
+        book_id: BookId,
+        engine_id: EngineId,
+        narrator: VoiceId,
+        transcript_id: domain::ids::TranscriptId,
+        job_id: JobId,
+    }
+
+    impl ExtendWorld {
+        async fn new(
+            chapters: Vec<Chapter>,
+            dicts: Vec<domain::ids::DictId>,
+            voicing: domain::transcript::Voicing,
+            extra_voices: &[VoiceId],
+        ) -> Self {
+            let world = Self {
+                books: InMemoryBookRepository::default(),
+                attributions: InMemoryAttributionRepository::default(),
+                castings: InMemoryCastingRepository::default(),
+                speakers: InMemorySpeakerRepository::default(),
+                dicts: InMemoryPronunciationDictRepository::default(),
+                engines: InMemoryEngineRegistry::default(),
+                voices: InMemoryVoiceCatalog::default(),
+                clips: InMemoryClipStore::default(),
+                transcripts: InMemoryTranscriptRepository::default(),
+                jobs: InMemoryJobRepository::default(),
+                ids: SequentialIds::default(),
+                book_id: BookId::from_uuid(Uuid::from_u128(1)),
+                engine_id: EngineId::parse("azure-tts").unwrap(),
+                narrator: VoiceId::parse("en-US-Jenny").unwrap(),
+                transcript_id: domain::ids::TranscriptId::from_uuid(Uuid::from_u128(2)),
+                job_id: JobId::from_uuid(Uuid::from_u128(3)),
+            };
+            world.books.seed(
+                Book::new(world.book_id, "Title", "Author", BookSource::Epub, chapters).unwrap(),
+            );
+            let mut all_voices = vec![world.narrator.clone()];
+            all_voices.extend_from_slice(extra_voices);
+            world.engines.register(
+                world.engine_id.clone(),
+                Arc::new(FakeTtsEngine::new(BTreeSet::new(), all_voices.clone())),
+            );
+            world
+                .voices
+                .store(world.engine_id.clone(), all_voices)
+                .await
+                .unwrap();
+
+            let mut transcript = domain::transcript::Transcript::new(
+                world.transcript_id,
+                world.book_id,
+                world.engine_id.clone(),
+                dicts,
+                vec![domain::transcript::Segment {
+                    id: domain::ids::SegmentId::new(0),
+                    chapter: domain::ids::ChapterIdx::new(0),
+                    speaker: domain::transcript::SpeakerRef::Narrator,
+                    text: "Intro.".to_owned(),
+                    marks: domain::markup::Marks::none(),
+                    spoken: None,
+                    render: domain::transcript::Rendered {
+                        voice: world.narrator.clone(),
+                        utterance: domain::utterances::Utterance::plain("Intro."),
+                        clip: domain::ids::ClipRef::from_uuid(Uuid::nil()),
+                        duration: Millis::new(1000),
+                    },
+                }],
+            )
+            .unwrap()
+            .with_voicing(voicing);
+            transcript.mark_finalized();
+            world.transcripts.seed(transcript);
+
+            world
+                .jobs
+                .save(&Job::new(world.job_id, JobKind::ExtendTranscript))
+                .await
+                .unwrap();
+            world
+        }
+
+        fn runner(
+            &self,
+        ) -> RunGenerateAudiobook<
+            &InMemoryBookRepository,
+            &InMemoryAttributionRepository,
+            &InMemoryCastingRepository,
+            &InMemorySpeakerRepository,
+            &InMemoryPronunciationDictRepository,
+            &InMemoryEngineRegistry,
+            &InMemoryVoiceCatalog,
+            &InMemoryClipStore,
+            &InMemoryTranscriptRepository,
+            &InMemoryJobRepository,
+            &SequentialIds,
+        > {
+            RunGenerateAudiobook::new(
+                &self.books,
+                &self.attributions,
+                &self.castings,
+                &self.speakers,
+                &self.dicts,
+                &self.engines,
+                &self.voices,
+                &self.clips,
+                &self.transcripts,
+                &self.jobs,
+                &self.ids,
+                SegmentLimits { target_chars: 500 },
+                NonZeroUsize::new(4).unwrap(),
+            )
+        }
+    }
+
+    fn two_plain_chapters() -> Vec<Chapter> {
+        vec![
+            Chapter::new(None, "Intro.".to_owned()).unwrap(),
+            Chapter::new(None, "More.".to_owned()).unwrap(),
+        ]
+    }
+
+    #[tokio::test]
+    async fn start_extend_refuses_when_nothing_is_missing() {
+        let world = ExtendWorld::new(
+            vec![Chapter::new(None, "Intro.".to_owned()).unwrap()],
+            vec![],
+            domain::transcript::Voicing::narrator_only(VoiceId::parse("en-US-Jenny").unwrap()),
+            &[],
+        )
+        .await;
+        let queue = InMemoryJobQueue::default();
+        // The world seeds one job for the run tests; a refused start adds none.
+        let jobs_before = world.jobs.list().await.unwrap().len();
+
+        let err = super::StartExtendTranscript::new(
+            &world.transcripts,
+            &world.books,
+            &world.jobs,
+            &queue,
+            &world.ids,
+        )
+        .run(world.transcript_id)
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            super::StartExtendTranscriptError::NothingToAppend(id) if id == world.transcript_id
+        ));
+        assert_eq!(world.jobs.list().await.unwrap().len(), jobs_before);
+    }
+
+    #[tokio::test]
+    async fn extend_skips_dicts_deleted_since_generation() {
+        let world = ExtendWorld::new(
+            two_plain_chapters(),
+            vec![domain::ids::DictId::from_uuid(Uuid::from_u128(9))],
+            domain::transcript::Voicing::narrator_only(VoiceId::parse("en-US-Jenny").unwrap()),
+            &[],
+        )
+        .await;
+
+        let appended = world
+            .runner()
+            .extend(world.job_id, world.transcript_id)
+            .await
+            .unwrap();
+        assert_eq!(appended, Some(1));
+        assert_eq!(
+            world.jobs.get(world.job_id).await.unwrap().unwrap().state(),
+            &JobState::Succeeded
+        );
+    }
+
+    #[tokio::test]
+    async fn extend_requires_an_attribution_for_a_cast_transcript() {
+        use domain::{casting::UncastPolicy, transcript::Voicing};
+
+        let world = ExtendWorld::new(
+            two_plain_chapters(),
+            vec![],
+            Voicing {
+                narrator: VoiceId::parse("en-US-Jenny").unwrap(),
+                narration: Narration::Cast {
+                    uncast: UncastPolicy::Reject,
+                },
+            },
+            &[],
+        )
+        .await;
+        let before = world
+            .transcripts
+            .get(world.transcript_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let err = world
+            .runner()
+            .extend(world.job_id, world.transcript_id)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RunGenerateAudiobookError::AttributionMissing(id) if id == world.book_id
+        ));
+        assert!(matches!(
+            world.jobs.get(world.job_id).await.unwrap().unwrap().state(),
+            JobState::Failed { .. }
+        ));
+        let after = world
+            .transcripts
+            .get(world.transcript_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test]
+    async fn extend_only_validates_labels_in_new_chapters() {
+        use domain::{
+            attribution::{Attribution, ContentHash, DialogueSpan, SpeakerLabel},
+            casting::{Casting, UncastPolicy},
+            ids::ChapterIdx,
+            speaker::Speaker,
+            transcript::{SpeakerRef, Voicing},
+        };
+
+        let dialogue = "Hello there.";
+        let body0 = format!("Intro.\n\n{dialogue}");
+        let body1 = format!("More.\n\n{dialogue}");
+        let chapters = vec![
+            Chapter::new(None, body0.clone()).unwrap(),
+            Chapter::new(None, body1.clone()).unwrap(),
+        ];
+        let gandalf_voice = VoiceId::parse("en-US-Davis").unwrap();
+        let world = ExtendWorld::new(
+            chapters.clone(),
+            vec![],
+            Voicing {
+                narrator: VoiceId::parse("en-US-Jenny").unwrap(),
+                narration: Narration::Cast {
+                    uncast: UncastPolicy::Reject,
+                },
+            },
+            std::slice::from_ref(&gandalf_voice),
+        )
+        .await;
+
+        // Chapter 0's speaker is nobody the roster knows; chapter 1's is cast.
+        let span = |chapter: u32, body: &str, label: &str| {
+            let start = body.find(dialogue).unwrap();
+            DialogueSpan {
+                chapter: ChapterIdx::new(chapter),
+                range: start..start + dialogue.len(),
+                label: SpeakerLabel::parse(label).unwrap(),
+            }
+        };
+        let attribution = Attribution::new(
+            world.book_id,
+            &chapters,
+            ContentHash::new("hash-v1").unwrap(),
+            vec![span(0, &body0, "Nobody"), span(1, &body1, "Gandalf")],
+        )
+        .unwrap();
+        world.attributions.save(&attribution).await.unwrap();
+
+        let gandalf_id = world.ids.new_speaker_id();
+        world
+            .speakers
+            .save(&Speaker::new(gandalf_id, "Gandalf").unwrap())
+            .await
+            .unwrap();
+        let mut casting = Casting::new(world.engine_id.clone());
+        casting.assign(gandalf_id, gandalf_voice.clone());
+        world.castings.save(&casting).await.unwrap();
+
+        let appended = world
+            .runner()
+            .extend(world.job_id, world.transcript_id)
+            .await
+            .unwrap();
+        assert_eq!(appended, Some(2));
+
+        let transcript = world
+            .transcripts
+            .get(world.transcript_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(transcript.segments().len(), 3);
+        assert_eq!(
+            transcript.segments()[2].speaker,
+            SpeakerRef::Character(gandalf_id)
+        );
+        assert_eq!(transcript.segments()[2].render.voice, gandalf_voice);
+        assert_eq!(transcript.segments()[1].render.voice, world.narrator);
     }
 }

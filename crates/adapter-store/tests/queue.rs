@@ -1,4 +1,5 @@
 use adapter_store::InMemoryJobQueue;
+use app::ports::extraction::ExtractionSource;
 use app::ports::jobs::JobQueue;
 use domain::generation::{GenerateParams, Narration};
 use domain::ids::{BookId, EngineId, JobId, SegmentId, TranscriptId, VoiceId};
@@ -30,6 +31,20 @@ async fn job_queue_tracks_enqueued_params_and_cancellation() {
     };
     queue
         .enqueue_regenerate_segments(job_id, regenerate)
+        .await
+        .unwrap();
+
+    queue
+        .enqueue_update_book(
+            job_id,
+            BookId::from_uuid(Uuid::from_u128(2)),
+            ExtractionSource::Epub("/books/new.epub".to_owned()),
+            true,
+        )
+        .await
+        .unwrap();
+    queue
+        .enqueue_extend_transcript(job_id, TranscriptId::from_uuid(Uuid::from_u128(3)))
         .await
         .unwrap();
 

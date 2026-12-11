@@ -27,12 +27,13 @@ use serde::{Deserialize, Serialize};
 use tower::ServiceExt as _;
 use tower_http::services::ServeFile;
 
+use app::ports::library::LibraryStanding;
 use app::use_cases::audit::{
-    DeleteTranscript, GetAnalysis, GetClip, GetFinalizedAudio, GetLibraryEntry, GetReviewStatus,
-    GetTranscript, LocateFinalizedAudio, LocateFinalizedAudioError, SetReviewStatus,
-    SetReviewStatusError,
+    DeleteTranscript, GetAnalysis, GetClip, GetFinalizedAudio, GetReviewStatus, GetTranscript,
+    LocateFinalizedAudio, LocateFinalizedAudioError, SetReviewStatus, SetReviewStatusError,
 };
 use app::use_cases::library::GetBook;
+use app::use_cases::library_state::GetLibraryStanding;
 
 use crate::{
     error::ApiError,
@@ -93,6 +94,11 @@ pub struct TranscriptDto {
     /// The m4b is the finished product: clips are gone, nothing can be
     /// regenerated, analyzed, or finalized again. The text stays readable.
     pub finalized: bool,
+    /// How many leading segments are in the m4b and can no longer change.
+    /// `finalized` is true when this equals the segment count.
+    pub sealed_segments: usize,
+    /// How many chapters of its book the transcript covers.
+    pub chapters: u32,
     pub segments: Vec<SegmentDto>,
     #[serde(rename = "_links")]
     pub links: Links,
@@ -137,6 +143,8 @@ fn transcript_dto(transcript: &Transcript) -> TranscriptDto {
         dicts: transcript.dicts().iter().map(ToString::to_string).collect(),
         revision: transcript.revision(),
         finalized: transcript.is_finalized(),
+        sealed_segments: transcript.sealed_len(),
+        chapters: transcript.next_chapter().get(),
         segments,
         links: Links::just_self(href),
     }
@@ -421,6 +429,11 @@ pub enum LibraryStateDto {
     OtherTranscript {
         transcript: String,
     },
+    /// This transcript is recorded as being in the library, and the library
+    /// reports no audio there.
+    Missing,
+    /// An entry is recorded, and the library couldn't be asked.
+    Unknown,
 }
 
 #[derive(Serialize)]
@@ -446,8 +459,8 @@ impl From<LocateFinalizedAudioError> for ApiError {
 }
 
 /// `can_publish`: a library is configured, so `POST /jobs` with kind
-/// `publish_audiobook` can run. Advertised as a `publish` link, unless this
-/// transcript is already the one in the library.
+/// `publish_audiobook` can run. Advertised as a `publish` link unless this
+/// transcript is the one in the library, or the library couldn't be asked.
 fn finalized_audio_dto(
     audio: &FinalizedAudio,
     can_publish: bool,
@@ -455,7 +468,14 @@ fn finalized_audio_dto(
 ) -> FinalizedAudioDto {
     let href = format!("/transcripts/{}/audio", audio.transcript());
     let mut links = vec![Link::get("self", href)];
-    if can_publish && !matches!(library, LibraryStateDto::InLibrary) {
+    if can_publish
+        && matches!(
+            library,
+            LibraryStateDto::NotInLibrary
+                | LibraryStateDto::OtherTranscript { .. }
+                | LibraryStateDto::Missing
+        )
+    {
         links.push(Link::new("publish", "/jobs", "POST"));
     }
     FinalizedAudioDto {
@@ -482,23 +502,27 @@ pub async fn get_finalized_audio(
         })?;
 
     // A missing transcript means no entry.
-    let entry = match GetTranscript::new(state.store.clone())
+    let standing = match GetTranscript::new(state.store.clone())
         .run(id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
     {
-        Some(t) => GetLibraryEntry::new(state.store.clone())
+        Some(t) => GetLibraryStanding::new(state.store.clone(), state.publisher.clone())
             .run(t.book())
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?,
-        None => None,
+        None => LibraryStanding::NotInLibrary,
     };
-    let library = match entry {
-        None => LibraryStateDto::NotInLibrary,
-        Some(e) if e.holds(id) => LibraryStateDto::InLibrary,
-        Some(e) => LibraryStateDto::OtherTranscript {
-            transcript: e.transcript().to_string(),
+    let library = match standing {
+        LibraryStanding::InLibrary(t) if t == id => LibraryStateDto::InLibrary,
+        LibraryStanding::InLibrary(t) => LibraryStateDto::OtherTranscript {
+            transcript: t.to_string(),
         },
+        LibraryStanding::Missing(t) if t == id => LibraryStateDto::Missing,
+        LibraryStanding::NotInLibrary | LibraryStanding::Missing(_) => {
+            LibraryStateDto::NotInLibrary
+        }
+        LibraryStanding::Unknown(_) => LibraryStateDto::Unknown,
     };
 
     let can_publish = state.publisher.is_some();

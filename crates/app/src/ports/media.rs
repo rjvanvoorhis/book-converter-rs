@@ -246,6 +246,38 @@ pub trait M4bWriter {
         clips: &[MuxClip],
         progress: &dyn MuxProgress,
     ) -> impl Future<Output = Result<Option<String>, M4bWriterError>> + Send;
+
+    /// Like [`Self::write`], but keeps `base`'s first `base.chapters` chapters
+    /// (copied, not re-encoded) and appends `clips` after them. `spec` covers
+    /// the whole transcript: its first `base.chapters` marks are the kept
+    /// chapters (their titles are used; their positions come from the file),
+    /// and `clips` begin exactly at mark `base.chapters`. `clips` may be
+    /// empty, which just cuts the file after the kept chapters. Reports
+    /// progress and honors `MuxControl::Stop` as `write` does.
+    ///
+    /// # Errors
+    /// [`M4bWriterError`] if the base can't be read, has fewer than
+    /// `base.chapters` chapters, its audio format differs from the new clips',
+    /// or anything `write` can fail on.
+    fn append(
+        &self,
+        transcript: TranscriptId,
+        base: &M4bBase,
+        spec: &M4bSpec,
+        clips: &[MuxClip],
+        progress: &dyn MuxProgress,
+    ) -> impl Future<Output = Result<Option<String>, M4bWriterError>> + Send;
+}
+
+/// An existing m4b to build on: its first `chapters` chapters stay exactly
+/// as they are, and everything after them is replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M4bBase {
+    /// A handle this machine can read as a file, normally
+    /// `FinalizedAudio::path`.
+    pub handle: String,
+    /// How many of its leading chapters to keep.
+    pub chapters: usize,
 }
 
 impl<T: M4bWriter + Sync> M4bWriter for &T {
@@ -257,5 +289,16 @@ impl<T: M4bWriter + Sync> M4bWriter for &T {
         progress: &dyn MuxProgress,
     ) -> impl Future<Output = Result<Option<String>, M4bWriterError>> + Send {
         (**self).write(transcript, spec, clips, progress)
+    }
+
+    fn append(
+        &self,
+        transcript: TranscriptId,
+        base: &M4bBase,
+        spec: &M4bSpec,
+        clips: &[MuxClip],
+        progress: &dyn MuxProgress,
+    ) -> impl Future<Output = Result<Option<String>, M4bWriterError>> + Send {
+        (**self).append(transcript, base, spec, clips, progress)
     }
 }

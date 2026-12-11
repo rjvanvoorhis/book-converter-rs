@@ -3,12 +3,13 @@
 
 use domain::{
     attribution::{Attribution, AttributionError, ContentHash, DialogueSpan, SpeakerLabel},
+    book::Book,
     ids::{BookId, JobId},
     job::{Job, JobError, JobKind},
 };
 
 use crate::ports::{
-    extraction::{SpeakerDetector, SpeakerDetectorError},
+    extraction::{DetectedAttribution, SpeakerDetector, SpeakerDetectorError},
     jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError},
     persistence::{
         AttributionRepository, AttributionRepositoryError, BookRepository, BookRepositoryError,
@@ -226,24 +227,31 @@ impl<D: SpeakerDetector, B: BookRepository, A: AttributionRepository, J: JobRepo
             .await?
             .ok_or(RunExtractSpeakersError::BookNotFound(book_id))?;
         let detected = self.detector.detect(&book).await?;
-
-        let spans = detected
-            .spans
-            .into_iter()
-            .map(|span| {
-                Ok(DialogueSpan {
-                    chapter: span.chapter,
-                    range: span.range,
-                    label: SpeakerLabel::parse(&span.label)?,
-                })
-            })
-            .collect::<Result<Vec<_>, AttributionError>>()?;
-        let content_hash = ContentHash::new(detected.content_hash)?;
-        let attribution = Attribution::new(book_id, book.chapters(), content_hash, spans)?;
+        let attribution = attribution_from_detection(&book, detected)?;
 
         self.attributions.save(&attribution).await?;
         Ok(())
     }
+}
+
+/// Validates a detector's raw output into an [`Attribution`] of `book`.
+pub(crate) fn attribution_from_detection(
+    book: &Book,
+    detected: DetectedAttribution,
+) -> Result<Attribution, AttributionError> {
+    let spans = detected
+        .spans
+        .into_iter()
+        .map(|span| {
+            Ok(DialogueSpan {
+                chapter: span.chapter,
+                range: span.range,
+                label: SpeakerLabel::parse(&span.label)?,
+            })
+        })
+        .collect::<Result<Vec<_>, AttributionError>>()?;
+    let content_hash = ContentHash::new(detected.content_hash)?;
+    Attribution::new(book.id(), book.chapters(), content_hash, spans)
 }
 
 #[cfg(test)]

@@ -37,8 +37,32 @@
 //! machines there. `POST /api/libraries/{id}/scan` (an admin API key as the
 //! bearer token) makes it look. A rejected scan is an error, even though the
 //! file is already in the library; uploading again overwrites the same
-//! destination. [`LibraryPublisher::remove`] does not scan: it only ever runs
-//! just before an upload, whose scan covers it.
+//! destination. The scan is asynchronous, so `upload` then polls the item
+//! list until the server shows the audio (see "What the library holds"),
+//! failing with `ScanNotSeen` if it never does. [`LibraryPublisher::remove`]
+//! does not scan: it only ever runs just before an upload, whose scan covers
+//! it.
+//!
+//! # What the library holds
+//!
+//! [`LibraryPublisher::present`] is the only statement of what is in the
+//! library. It asks the server's item list once and confirms a handle by
+//! *folder*, not by file name: the handle's folder, relative to the library
+//! folder, must equal the `relPath` of an item that has audio and is not
+//! marked missing. A handle outside the library folder is never confirmed.
+//! An item folder moved or renamed on the server therefore reads as missing.
+//! [`LibraryPublisher::upload`] waits, after its scan request, until the
+//! server lists the audio, so a book doesn't read as missing right after a
+//! successful publish.
+//!
+//! # Moved audio
+//!
+//! [`LibraryPublisher::moved`] runs after an upload that replaced a library
+//! copy. If the new audio is in another folder, the old folder is gone, and
+//! the server lists an item at exactly that folder marked missing, it deletes
+//! that item's record (`DELETE /api/items/{id}`, never with `hard`, so no
+//! file is touched). Audio replaced in the same folder keeps its item, and
+//! the listener's progress with it.
 //!
 //! # Handles
 //!
@@ -63,7 +87,11 @@
 //! this app extracts. An item counts as having audio if it has any audio
 //! file at all.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
 
 use app::ports::library::{
     LibraryCatalog, LibraryCatalogError, LibraryEbook, LibraryPublisher, LibraryPublisherError,
@@ -114,6 +142,16 @@ pub enum AudiobookshelfError {
     OutsideLibrary {
         /// The offending path.
         path: String,
+    },
+    /// ABS refused to delete a library item's record.
+    #[error("Audiobookshelf refused to delete item {item} ({status}): {body}")]
+    DeleteRejected {
+        /// The item id.
+        item: String,
+        /// The HTTP status.
+        status: u16,
+        /// The response body.
+        body: String,
     },
     /// ABS refused to list the library's items.
     #[error(
@@ -167,6 +205,16 @@ pub enum AudiobookshelfError {
         /// The item's path relative to its library folder, per the server.
         path: String,
     },
+    /// The file is in place, but the server never listed its audio.
+    #[error(
+        "copied to {path}, but Audiobookshelf did not list audio there within {seconds}s; check the server's scan, then send again"
+    )]
+    ScanNotSeen {
+        /// The destination the audio was copied to.
+        path: String,
+        /// How long the server was given, in seconds.
+        seconds: u64,
+    },
     /// An item id that can't be one of ABS's.
     #[error("not an Audiobookshelf item id: {item:?}")]
     InvalidItemId {
@@ -195,8 +243,14 @@ struct ItemsPage {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ItemDto {
     id: String,
+    /// The item's folder relative to the library folder, forward slashes.
+    #[serde(default)]
+    rel_path: Option<String>,
+    #[serde(default)]
+    is_missing: Option<bool>,
     #[serde(default)]
     media: MediaDto,
 }
@@ -229,14 +283,21 @@ struct WorkDto {
     is_file: Option<bool>,
 }
 
+impl MediaDto {
+    /// Whether the item has any audio file at all.
+    fn has_audio(&self) -> bool {
+        self.num_audio_files.unwrap_or(0) > 0 || self.num_tracks.unwrap_or(0) > 0
+    }
+}
+
 impl ItemDto {
     /// This item as a [`LibraryEbook`], if it is an epub with no audio.
     fn into_ebook(self) -> Option<LibraryEbook> {
         let media = self.media;
+        let has_audio = media.has_audio();
         let is_epub = media
             .ebook_format
             .is_some_and(|f| f.eq_ignore_ascii_case("epub"));
-        let has_audio = media.num_audio_files.unwrap_or(0) > 0 || media.num_tracks.unwrap_or(0) > 0;
         (is_epub && !has_audio).then(|| LibraryEbook {
             id: self.id,
             title: media.metadata.title.unwrap_or_default(),
@@ -256,7 +317,13 @@ pub struct AudiobookshelfLibrary {
     base_url: String,
     library_id: String,
     token: String,
+    scan_wait: Duration,
+    scan_poll: Duration,
 }
+
+/// How long a request for the item list may take before the server counts as
+/// unreachable.
+const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl AudiobookshelfLibrary {
     /// Creates a publisher writing under `library_dir` (the library folder
@@ -275,7 +342,25 @@ impl AudiobookshelfLibrary {
             base_url: base_url.into(),
             library_id: library_id.into(),
             token: token.into(),
+            scan_wait: Duration::from_secs(120),
+            scan_poll: Duration::from_secs(1),
         }
+    }
+
+    /// Sets how long [`LibraryPublisher::upload`] waits for the server to
+    /// list the uploaded audio after the scan request (default 120 s).
+    #[must_use]
+    pub const fn with_scan_wait(mut self, wait: Duration) -> Self {
+        self.scan_wait = wait;
+        self
+    }
+
+    /// Sets how often [`LibraryPublisher::upload`] asks while waiting
+    /// (default 1 s).
+    #[must_use]
+    pub const fn with_scan_poll(mut self, poll: Duration) -> Self {
+        self.scan_poll = poll;
+        self
     }
 
     async fn upload_inner(
@@ -322,7 +407,47 @@ impl AudiobookshelfLibrary {
             });
         }
 
-        Ok(dest.to_string_lossy().into_owned())
+        let published = dest.to_string_lossy().into_owned();
+        self.wait_for_scan(&published).await?;
+        Ok(published)
+    }
+
+    /// Polls the server's item list until it shows audio at `published`, for
+    /// at most `scan_wait`. A poll that fails is retried until the deadline.
+    async fn wait_for_scan(&self, published: &str) -> Result<(), AudiobookshelfError> {
+        let deadline = tokio::time::Instant::now() + self.scan_wait;
+        let handles = [published.to_owned()];
+        loop {
+            if let Ok(answers) = self.present_inner(&handles).await
+                && answers.first() == Some(&true)
+            {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(AudiobookshelfError::ScanNotSeen {
+                    path: published.to_owned(),
+                    seconds: self.scan_wait.as_secs(),
+                });
+            }
+            tokio::time::sleep(self.scan_poll).await;
+        }
+    }
+
+    /// Asks the server once for its items and answers, per handle, whether
+    /// an item with audio (not marked missing) lives in the handle's folder.
+    async fn present_inner(&self, published: &[String]) -> Result<Vec<bool>, AudiobookshelfError> {
+        let root = std::path::absolute(&self.library_dir)?;
+        let with_audio: HashSet<String> = self
+            .items()
+            .await?
+            .into_iter()
+            .filter(|item| item.is_missing != Some(true) && item.media.has_audio())
+            .filter_map(|item| item.rel_path)
+            .collect();
+        Ok(published
+            .iter()
+            .map(|handle| rel_dir(&root, handle).is_some_and(|dir| with_audio.contains(&dir)))
+            .collect())
     }
 
     async fn download_inner(published: &str) -> Result<String, AudiobookshelfError> {
@@ -375,6 +500,49 @@ impl AudiobookshelfLibrary {
         Ok(())
     }
 
+    /// Deletes the record of an item ABS reports missing at `old`'s folder,
+    /// when `new` is in another folder and `old`'s folder is gone. Never
+    /// sends `hard`, so no file is touched.
+    async fn moved_inner(&self, old: &str, new: &str) -> Result<(), AudiobookshelfError> {
+        let root = std::path::absolute(&self.library_dir)?;
+        let Some(old_dir) = rel_dir(&root, old) else {
+            return Ok(());
+        };
+        if rel_dir(&root, new).as_deref() == Some(old_dir.as_str()) {
+            return Ok(());
+        }
+        if let Some(folder) = Path::new(old).parent()
+            && tokio::fs::try_exists(folder).await?
+        {
+            // The folder still holds something (an ebook, say): the item is
+            // still real.
+            return Ok(());
+        }
+        let items = self.items().await?;
+        for item in items
+            .iter()
+            .filter(|i| i.is_missing == Some(true) && i.rel_path.as_deref() == Some(&old_dir))
+        {
+            check_item_id(&item.id)?;
+            let response = self
+                .client
+                .delete(self.api(&format!("items/{}", item.id)))
+                .bearer_auth(&self.token)
+                .send()
+                .await?;
+            let status = response.status();
+            // A 404 means someone already removed it.
+            if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
+                return Err(AudiobookshelfError::DeleteRejected {
+                    item: item.id.clone(),
+                    status: status.as_u16(),
+                    body: response.text().await.unwrap_or_default(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     async fn discard_inner(audio: &str) -> Result<(), AudiobookshelfError> {
         match tokio::fs::remove_file(audio).await {
             Ok(()) => Ok(()),
@@ -387,7 +555,8 @@ impl AudiobookshelfLibrary {
         format!("{}/api/{path}", self.base_url.trim_end_matches('/'))
     }
 
-    async fn ebooks_inner(&self) -> Result<Vec<LibraryEbook>, AudiobookshelfError> {
+    /// Every item in the library, from one request.
+    async fn items(&self) -> Result<Vec<ItemDto>, AudiobookshelfError> {
         let response = self
             .client
             .get(self.api(&format!(
@@ -395,6 +564,7 @@ impl AudiobookshelfLibrary {
                 self.library_id
             )))
             .bearer_auth(&self.token)
+            .timeout(LIST_TIMEOUT)
             .send()
             .await?;
         let status = response.status();
@@ -405,8 +575,13 @@ impl AudiobookshelfLibrary {
             });
         }
         let page: ItemsPage = response.json().await?;
-        let mut ebooks: Vec<LibraryEbook> = page
-            .results
+        Ok(page.results)
+    }
+
+    async fn ebooks_inner(&self) -> Result<Vec<LibraryEbook>, AudiobookshelfError> {
+        let mut ebooks: Vec<LibraryEbook> = self
+            .items()
+            .await?
             .into_iter()
             .filter_map(ItemDto::into_ebook)
             .collect();
@@ -554,6 +729,31 @@ impl LibraryPublisher for AudiobookshelfLibrary {
     async fn discard(&self, audio: &str) -> Result<(), LibraryPublisherError> {
         Self::discard_inner(audio).await.map_err(err)
     }
+
+    async fn present(&self, published: &[String]) -> Result<Vec<bool>, LibraryPublisherError> {
+        self.present_inner(published).await.map_err(err)
+    }
+
+    async fn moved(&self, old: &str, new: &str) -> Result<(), LibraryPublisherError> {
+        self.moved_inner(old, new).await.map_err(err)
+    }
+}
+
+/// The library-relative folder of the audio at `published`, as the server
+/// writes `relPath` (forward slashes), or `None` if `published` isn't a file
+/// inside the library folder. Built from path components, never by string
+/// replacement on the whole path.
+fn rel_dir(root: &Path, published: &str) -> Option<String> {
+    let relative = Path::new(published).strip_prefix(root).ok()?;
+    let folder = relative.parent()?;
+    let mut parts = Vec::new();
+    for c in folder.components() {
+        match c {
+            Component::Normal(name) => parts.push(name.to_str()?),
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 /// Copies `source` to `dest` so that `dest` appears only once complete:

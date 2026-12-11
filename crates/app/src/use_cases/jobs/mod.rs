@@ -13,6 +13,7 @@ pub mod generate_audiobook;
 pub mod generate_sample;
 pub mod publish_audiobook;
 pub mod regenerate_segments;
+pub mod update_book;
 
 /// Joins preflight problems' own messages for a `Start*`/`Run*` error's
 /// `Display` — "first problem; second problem" — so a client sees each

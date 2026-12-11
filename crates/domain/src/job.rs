@@ -98,6 +98,11 @@ pub enum JobKind {
     GenerateSample,
     /// Moves a finished m4b into the audiobook library.
     PublishAudiobook,
+    /// Re-imports a book's source and lines its chapters up with the old
+    /// ones.
+    UpdateBook,
+    /// Narrates a book's chapters a transcript doesn't cover yet.
+    ExtendTranscript,
 }
 
 /// Errors returned by [`JobState`]'s transition methods and their [`Job`]

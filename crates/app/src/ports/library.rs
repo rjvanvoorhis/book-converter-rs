@@ -5,6 +5,7 @@
 
 use std::future::Future;
 
+use domain::ids::TranscriptId;
 use domain::publication::Placement;
 
 /// An opaque failure from a [`LibraryPublisher`]'s backing library.
@@ -87,9 +88,70 @@ pub trait LibraryPublisher {
         &self,
         audio: &str,
     ) -> impl Future<Output = Result<(), LibraryPublisherError>> + Send;
+
+    /// For each library handle in `published`, whether the library itself
+    /// reports audio there right now. The answers are in `published`'s order.
+    /// A handle the library has never heard of is `false`, not an error.
+    ///
+    /// This asks the library; it does not look at files. It is what makes
+    /// "in the library" the library's statement and not a local record.
+    ///
+    /// # Errors
+    /// [`LibraryPublisherError`] if the library can't be asked.
+    fn present(
+        &self,
+        published: &[String],
+    ) -> impl Future<Output = Result<Vec<bool>, LibraryPublisherError>> + Send;
+
+    /// Tells the library that the audio it held at `old` has been removed and
+    /// now lives at `new`, so it can drop whatever record it kept for `old`'s
+    /// place if that place is now empty. Does nothing when both are in the same
+    /// place: a work replaced in place keeps its identity (and a listener's
+    /// progress). A library with nothing to drop succeeds.
+    ///
+    /// Called after a successful [`Self::upload`], best-effort: a failure
+    /// leaves a stale record in the library, never lost audio.
+    ///
+    /// # Errors
+    /// [`LibraryPublisherError`] if the library can't be asked or updated.
+    fn moved(
+        &self,
+        old: &str,
+        new: &str,
+    ) -> impl Future<Output = Result<(), LibraryPublisherError>> + Send;
+}
+
+/// Where a book's audio stands in the audiobook library: what the app
+/// recorded (`LibraryEntry`), checked against what the library reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryStanding {
+    /// Nothing was recorded for the book.
+    NotInLibrary,
+    /// The library confirms the recorded transcript's audio.
+    InLibrary(TranscriptId),
+    /// An entry is recorded, and the library reports no audio there.
+    Missing(TranscriptId),
+    /// An entry is recorded, and the library couldn't be asked (none is
+    /// configured, or it didn't answer).
+    Unknown(TranscriptId),
 }
 
 impl<T: LibraryPublisher + Sync> LibraryPublisher for &T {
+    fn present(
+        &self,
+        published: &[String],
+    ) -> impl Future<Output = Result<Vec<bool>, LibraryPublisherError>> + Send {
+        (**self).present(published)
+    }
+
+    fn moved(
+        &self,
+        old: &str,
+        new: &str,
+    ) -> impl Future<Output = Result<(), LibraryPublisherError>> + Send {
+        (**self).moved(old, new)
+    }
+
     fn upload(
         &self,
         audio: &str,

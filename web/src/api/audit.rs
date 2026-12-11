@@ -49,6 +49,10 @@ pub struct Transcript {
     /// analyzed, reviewed, or finalized again.
     #[serde(default)]
     pub finalized: bool,
+    /// How many leading segments are in the m4b and have no clip. Only
+    /// these are read-only; later ones (new chapters) can still be edited.
+    #[serde(default)]
+    pub sealed_segments: u32,
     pub segments: Vec<Segment>,
 }
 
@@ -74,6 +78,12 @@ pub struct TranscriptSummary {
     pub revision: u64,
     #[serde(default)]
     pub finalized: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub sealed_segments: u32,
+    /// How many chapters the transcript covers; 0 from an older server.
+    #[serde(default)]
+    pub chapters: u32,
 }
 
 /// Every transcript generated for `book_id` so far — empty if it never has
@@ -121,6 +131,10 @@ pub enum LibraryState {
     OtherTranscript {
         transcript: String,
     },
+    /// Recorded as in the library, but the library reports no audio there.
+    Missing,
+    /// Recorded as in the library, and the library couldn't be asked.
+    Unknown,
 }
 
 #[derive(Debug, Clone, Deserialize)]

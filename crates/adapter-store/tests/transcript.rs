@@ -1,12 +1,14 @@
 use adapter_store::SqliteStore;
 use app::ports::persistence::TranscriptRepository;
+use domain::casting::UncastPolicy;
 use domain::duration::Millis;
+use domain::generation::Narration;
 use domain::ids::{
     BookId, ChapterIdx, ClipRef, EngineId, SegmentId, SpeakerId, TranscriptId, VoiceId,
 };
 use domain::markup::{Marks, StyleSpan, TextStyle};
 use domain::pronunciation::Ipa;
-use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript};
+use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript, Voicing};
 use domain::utterances::{IpaSpan, Utterance};
 use uuid::Uuid;
 
@@ -28,6 +30,7 @@ fn narrator_segment(id: u32, text: &str, clip_seed: u128) -> Segment {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn transcript_round_trips_with_ipa_and_cast_speakers() {
     let store = SqliteStore::open_in_memory().unwrap();
 
@@ -77,7 +80,13 @@ async fn transcript_round_trips_with_ipa_and_cast_speakers() {
             },
         ],
     )
-    .unwrap();
+    .unwrap()
+    .with_voicing(Voicing {
+        narrator: VoiceId::parse("en-US-Jenny").unwrap(),
+        narration: Narration::Cast {
+            uncast: UncastPolicy::Reject,
+        },
+    });
 
     // Bump the revision before saving, so we can confirm it survives the
     // round trip instead of silently resetting to 0.
@@ -112,6 +121,84 @@ async fn transcript_round_trips_with_ipa_and_cast_speakers() {
     let reloaded = store.get(transcript_id).await.unwrap().unwrap();
     assert!(reloaded.is_finalized());
     assert_eq!(reloaded, finalized);
+
+    // A recorded voicing survives, as does a partly sealed transcript.
+    assert_eq!(
+        reloaded.recorded_voicing(),
+        Some(&Voicing {
+            narrator: VoiceId::parse("en-US-Jenny").unwrap(),
+            narration: Narration::Cast {
+                uncast: UncastPolicy::Reject,
+            },
+        })
+    );
+    let chapter_one = |id: u32, chapter: u32| Segment {
+        chapter: ChapterIdx::new(chapter),
+        ..narrator_segment(id, "More.", 20 + u128::from(id))
+    };
+    let mut partly = Transcript::new(
+        TranscriptId::from_uuid(Uuid::from_u128(30)),
+        BookId::from_uuid(Uuid::from_u128(3)),
+        EngineId::parse("azure-tts").unwrap(),
+        vec![],
+        vec![chapter_one(0, 0), chapter_one(1, 1), chapter_one(2, 2)],
+    )
+    .unwrap()
+    .with_voicing(Voicing::narrator_only(
+        VoiceId::parse("en-US-Jenny").unwrap(),
+    ));
+    partly.seal_through(2).unwrap();
+    store.save(&partly).await.unwrap();
+    let reloaded = store.get(partly.id()).await.unwrap().unwrap();
+    assert_eq!(reloaded.sealed_len(), 2);
+    assert!(!reloaded.is_finalized());
+    assert_eq!(reloaded, partly);
+}
+
+#[tokio::test]
+async fn rows_saved_before_sealing_load_as_fully_sealed() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let id = TranscriptId::from_uuid(Uuid::from_u128(40));
+    let book = BookId::from_uuid(Uuid::from_u128(41));
+    let segment = |index: u32, clip: u128| {
+        serde_json::json!({
+            "id": index,
+            "chapter": index,
+            "speaker": "Narrator",
+            "text": "Hello.",
+            "render": {
+                "voice": "simon",
+                "utterance": { "text": "Hello.", "ipa_spans": [] },
+                "clip": Uuid::from_u128(clip).to_string(),
+                "duration_ms": 1000,
+            },
+        })
+    };
+    // The shape before voicing and sealing were recorded: only `finalized`.
+    let value = serde_json::json!({
+        "id": id.to_string(),
+        "book": book.to_string(),
+        "engine": "azure-tts",
+        "dicts": [],
+        "segments": [segment(0, 50), segment(1, 51)],
+        "revision": 3,
+        "finalized": true,
+    });
+    store
+        .save_row("transcripts", id.to_string(), &value)
+        .await
+        .unwrap();
+
+    let loaded = store.get(id).await.unwrap().unwrap();
+
+    assert!(loaded.recorded_voicing().is_none());
+    assert_eq!(
+        loaded.voicing(),
+        Voicing::narrator_only(VoiceId::parse("simon").unwrap())
+    );
+    assert_eq!(loaded.sealed_len(), 2);
+    assert!(loaded.is_finalized());
+    assert_eq!(loaded.revision(), 3);
 }
 
 #[tokio::test]

@@ -10,7 +10,7 @@ use domain::{
 };
 
 use crate::ports::{
-    extraction::{BookExtractor, BookExtractorError, ExtractionSource},
+    extraction::{BookExtractor, BookExtractorError, ExtractedChapter, ExtractionSource},
     jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError},
     persistence::{BookRepository, BookRepositoryError},
     system::IdGenerator,
@@ -215,17 +215,7 @@ impl<E: BookExtractor, B: BookRepository, J: JobRepository, I: IdGenerator>
         // matching, segmentation) sees it — see `domain::text::canonicalize`.
         // Applied once, here, so it covers every `BookExtractor` source
         // uniformly rather than relying on each adapter to do it itself.
-        let chapters = extracted
-            .chapters
-            .into_iter()
-            .map(|chapter| {
-                let title = chapter.title.as_deref().map(canonicalize);
-                let marks = Marks::new(chapter.marks)?;
-                marks.fits(&chapter.body)?;
-                let (body, marks) = canonicalize_marked(&chapter.body, &marks);
-                Ok(Chapter::with_marks(title.as_deref(), body, marks)?)
-            })
-            .collect::<Result<Vec<_>, RunExtractBookError>>()?;
+        let chapters = canonical_chapters::<RunExtractBookError>(extracted.chapters)?;
 
         let id = self.ids.new_book_id();
         let book = Book::new(
@@ -238,6 +228,25 @@ impl<E: BookExtractor, B: BookRepository, J: JobRepository, I: IdGenerator>
         self.books.save(&book).await?;
         Ok(id)
     }
+}
+
+/// Turns extracted chapters into validated [`Chapter`]s, canonicalizing each
+/// one's title and text (and moving its formatting spans with the text).
+/// Generic over the error so each caller reports a bad span as it always has.
+pub(crate) fn canonical_chapters<E>(extracted: Vec<ExtractedChapter>) -> Result<Vec<Chapter>, E>
+where
+    E: From<MarkupError> + From<ChapterError>,
+{
+    extracted
+        .into_iter()
+        .map(|chapter| {
+            let title = chapter.title.as_deref().map(canonicalize);
+            let marks = Marks::new(chapter.marks)?;
+            marks.fits(&chapter.body)?;
+            let (body, marks) = canonicalize_marked(&chapter.body, &marks);
+            Ok(Chapter::with_marks(title.as_deref(), body, marks)?)
+        })
+        .collect()
 }
 
 #[cfg(test)]

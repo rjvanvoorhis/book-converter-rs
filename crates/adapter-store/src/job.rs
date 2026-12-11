@@ -38,6 +38,8 @@ enum JobKindRow {
     FinalizeAudiobook,
     GenerateSample,
     PublishAudiobook,
+    UpdateBook,
+    ExtendTranscript,
 }
 
 impl From<JobKind> for JobKindRow {
@@ -52,6 +54,8 @@ impl From<JobKind> for JobKindRow {
             JobKind::FinalizeAudiobook => Self::FinalizeAudiobook,
             JobKind::GenerateSample => Self::GenerateSample,
             JobKind::PublishAudiobook => Self::PublishAudiobook,
+            JobKind::UpdateBook => Self::UpdateBook,
+            JobKind::ExtendTranscript => Self::ExtendTranscript,
         }
     }
 }
@@ -68,6 +72,8 @@ impl From<JobKindRow> for JobKind {
             JobKindRow::FinalizeAudiobook => Self::FinalizeAudiobook,
             JobKindRow::GenerateSample => Self::GenerateSample,
             JobKindRow::PublishAudiobook => Self::PublishAudiobook,
+            JobKindRow::UpdateBook => Self::UpdateBook,
+            JobKindRow::ExtendTranscript => Self::ExtendTranscript,
         }
     }
 }
