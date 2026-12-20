@@ -15,10 +15,16 @@ pub mod uploads;
 use gloo_net::http::{Method, RequestBuilder};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-/// The running `bin` server's base URL. Hard-coded for now — this is a
-/// local-first tool with no deployment story yet, same scope as `bin`'s own
-/// hard-coded defaults.
-pub const API_BASE: &str = "http://127.0.0.1:3000";
+/// The running `bin` server's base URL, fixed at build time: the
+/// `FORGE_API_BASE` environment variable seen by `trunk serve`/`trunk build`
+/// (e.g. `FORGE_API_BASE=http://192.168.0.200:3000 trunk serve`, or a line in
+/// the repo's `.env`, which `cargo xtask` exports to `trunk`). Unset, it is
+/// `bin`'s default address. No trailing slash: paths are appended as
+/// `/jobs`, `/clips/...`. Cargo rebuilds the UI when the variable changes.
+pub const API_BASE: &str = match option_env!("FORGE_API_BASE") {
+    Some(base) => base,
+    None => "http://127.0.0.1:3000",
+};
 
 /// A failed API call: either the network/transport failed, or the server
 /// responded with a non-2xx status and (usually) a `{"error": "..."}` body.

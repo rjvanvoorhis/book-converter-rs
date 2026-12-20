@@ -114,6 +114,13 @@ the repo root first, so a bare `cargo xtask` gets local defaults —
 including the Audiobookshelf API key. Precedence: flag, then real
 environment, then `.env`. Never commit `.env`.
 
+The web UI's API address is fixed when `trunk` builds it: `FORGE_API_BASE`
+(default `http://127.0.0.1:3000`, `bin`'s own default), read with
+`option_env!` in `web/src/api/mod.rs`. Set it to reach a `bin` on another
+machine, e.g. `FORGE_API_BASE=http://192.168.0.200:3000 trunk serve`, or put
+it in `.env` (xtask exports `.env` to `trunk`). `bin` must then listen on an
+address that machine can reach (`--bind-addr 0.0.0.0:3000`).
+
 It does *not* start `pocket-tts-adapter` (a separate sibling project) —
 have that running first (default `http://localhost:8000`, overridable via
 `--engine-url`); `bin` calls it once at startup and fails fast if it's

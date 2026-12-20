@@ -774,7 +774,10 @@ async fn copy_verified(
         tokio::fs::create_dir_all(parent).await?;
     }
     let partial = part_path(dest);
-    tokio::fs::copy(source, &partial).await?;
+    if let Err(e) = copy_contents(source, &partial).await {
+        let _ = tokio::fs::remove_file(&partial).await;
+        return Err(e.into());
+    }
     let actual = tokio::fs::metadata(&partial).await?.len();
     if actual != expected {
         let _ = tokio::fs::remove_file(&partial).await;
@@ -791,7 +794,22 @@ async fn copy_verified(
     Ok(())
 }
 
-const FORBIDDEN: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+/// Copies `source`'s bytes into a new file at `dest`, and nothing else.
+///
+/// Not `tokio::fs::copy`: that also copies the source's permission bits,
+/// and a library folder on an SMB share mounted through GVFS refuses
+/// `chmod` with `EOPNOTSUPP` (os error 95), failing the whole copy. The new
+/// file takes the destination's default mode instead.
+async fn copy_contents(source: &str, dest: &Path) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut from = tokio::fs::File::open(source).await?;
+    let mut to = tokio::fs::File::create(dest).await?;
+    tokio::io::copy(&mut from, &mut to).await?;
+    to.flush().await
+}
+
+const FORBIDDEN: &[char] =&['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
 const RESERVED: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
