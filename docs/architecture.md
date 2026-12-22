@@ -847,7 +847,9 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
   collections wrapped `{data, total, page, _links}` (see
   `crates/adapter-http/src/lib.rs`/`hal.rs`). `bin` runs it as an
   in-process server (`POST /jobs` persists+enqueues then `tokio::spawn`s
-  the matching `Run*`, same one-process-worker-pool decision as always).
+  the matching `Run*`, same one-process-worker-pool decision as always;
+  heavy kinds now go through a one-at-a-time worker instead, see "Heavy jobs
+  run one at a time").
   Recording this now because the gap between code and doc was only
   noticed while scaffolding the web UI below — nothing architecturally
   new here, just closing a doc lag.
@@ -1967,6 +1969,45 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
   removes exactly its two pages; an ad in an epub with no semantics is
   still extracted.
 
+- **Heavy jobs run one at a time, in order; a restart fails what it
+  interrupted.** Until now `POST /jobs` `tokio::spawn`ed every job's `Run*`
+  at once, so `Queued` lasted milliseconds and nothing limited work across
+  jobs: each generation capped its own renders at the engine's
+  `max_concurrency`, so three books meant three times the engine's workers
+  in flight. The engine queued the excess rather than failing, so books
+  shared it and all finished late together; a fast-tier and a quality-tier
+  job (separate worker pools) or a finalize (one ffmpeg per core) beside a
+  generation genuinely oversubscribed the laptop's CPU. And a restart left
+  whatever was running `Running` forever, undeletable without a cancel.
+  - `adapter-http`'s `JobWorker` (`worker.rs`) runs generate, extend
+    transcript, regenerate segments and finalize jobs one at a time, in the
+    order the server accepted them: an unbounded channel drained by one
+    task, started on the first submit. Every other kind (extract, detect
+    speakers, voice sample, analyze, publish, update book) still starts at
+    once: they are short, CPU-light, or awaited by the UI (an update's dry
+    run, a voice sample), and putting them behind a 3-hour generation would
+    make the page wait for it. One lane for all heavy kinds rather than one
+    per engine tier, because the tiers share the CPU.
+  - A job waits in `Queued` until its turn, so the state now means
+    something; the UI says "Queued…". Before running one, the worker
+    re-reads it and skips it unless it is still `Queued` (cancelled while
+    waiting). Each job runs in its own `tokio::spawn`, so a panic ends that
+    job, not the worker; the job is then marked failed.
+  - Not a rework of the `JobQueue` port, which still only records what was
+    enqueued: the parameters already reach `Run*` as a closure's captures,
+    and a typed queue the worker reads back would have needed a payload
+    enum over every kind. The queue is in memory either way.
+  - `FailInterruptedJobs` (`app::use_cases::job_control`) fails every
+    `Queued`/`Running` job with a reason; `bin` calls it once at startup,
+    before serving, since in-memory parameters can't be resumed. A `Queued`
+    job is started and then failed: the domain only fails a running job,
+    and composing two legal transitions avoided changing that invariant.
+    What a failed job leaves behind is as before: orphaned clips from a
+    generation (open question #1), a finalize's cached parts (a retry
+    reuses them), already-regenerated segments.
+  - Cancelling a running heavy job still stops it at its next progress
+    report, after which the worker moves on.
+
 ## Open questions
 
 1. Before finalize, a regenerated segment's old clip is orphaned on disk,
@@ -1988,7 +2029,8 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
 6. `GenerateAudiobook`'s crash-resume: the current `RunGenerateAudiobook`
    renders segments concurrently (bounded by the engine's reported
    `max_concurrency`) within one `Run` call and stops cleanly on external
-   cancellation, but a process crash mid-render loses all progress
+   cancellation, but a process crash mid-render loses all progress (the
+   job is marked failed at the next startup, so it doesn't sit `Running`)
    — `Transcript::new` only accepts a complete, fully-rendered segment list,
    so there's no partial transcript a retry could resume from. True
    crash-resume (reusing clips a prior, interrupted attempt already

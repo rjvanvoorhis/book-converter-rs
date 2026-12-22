@@ -46,7 +46,7 @@ use adapter_tts_pockettts::{PocketTtsEngine, Tier};
 use anyhow::{Context, bail};
 use app::{
     testing::{InMemoryEngineRegistry, InMemoryVoiceCatalog},
-    use_cases::catalog::RefreshVoices,
+    use_cases::{catalog::RefreshVoices, job_control::FailInterruptedJobs},
 };
 use clap::Parser;
 use domain::{ids::EngineId, segmentation::SegmentLimits};
@@ -159,6 +159,18 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("creating uploads directory {}", uploads_dir.display()))?;
 
     let store = SqliteStore::open(output_dir.join("forge.db")).context("opening the store")?;
+    // Jobs run in this process, so any left queued or running by the last
+    // one will never finish. Fail them before accepting new work.
+    let interrupted = FailInterruptedJobs::new(&store)
+        .run_all("interrupted: the server restarted before this job finished")
+        .await
+        .context("failing jobs interrupted by the last shutdown")?;
+    if !interrupted.is_empty() {
+        println!(
+            "Marked {} job(s) interrupted by the last shutdown as failed",
+            interrupted.len()
+        );
+    }
     let clips = FileClipStore::new(output_dir.join("clips"));
     let samples = FileVoiceSampleStore::new(output_dir.join("samples"));
     let extractor = FileBookExtractor;

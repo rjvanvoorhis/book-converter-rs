@@ -1,4 +1,4 @@
-//! `GetJob`, `ListJobs`, `CancelJob`, `DeleteJob`. Round 5 of the app-layer backlog.
+//! `GetJob`, `ListJobs`, `CancelJob`, `DeleteJob`, `FailInterruptedJobs`.
 
 use domain::{
     ids::JobId,
@@ -257,6 +257,146 @@ impl<R: JobRepository, Q: JobQueue> CancelJob<R, Q> {
         self.repo.save(&job).await?;
         self.queue.cancel(id).await?;
         Ok(())
+    }
+}
+
+/// Marks jobs whose work was lost as [`JobState::Failed`], so they don't sit
+/// in `Queued` or `Running` forever.
+///
+/// Jobs run inside the server process, and their parameters live only in
+/// memory, so a job that was queued or running when the process stopped will
+/// never be picked up again. The server calls [`run_all`](Self::run_all) once
+/// at startup, before it accepts requests; the worker calls
+/// [`run`](Self::run) for one job whose work panicked.
+///
+/// A `Queued` job is started and then failed: the domain only fails a
+/// running job, since every other failure happens during the run.
+pub struct FailInterruptedJobs<R> {
+    repo: R,
+}
+
+impl<R: JobRepository> FailInterruptedJobs<R> {
+    /// Creates the use case over `repo`.
+    pub const fn new(repo: R) -> Self {
+        Self { repo }
+    }
+
+    /// Fails every `Queued` or `Running` job with `reason`, and returns their
+    /// ids. Finished jobs are untouched.
+    ///
+    /// # Errors
+    /// [`JobRepositoryError`] if the backing store fails. Jobs failed before
+    /// the error stay failed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::ids::JobId;
+    /// use domain::job::{Job, JobKind, JobState, Progress};
+    /// use uuid::Uuid;
+    /// use app::ports::jobs::JobRepository;
+    /// use app::testing::InMemoryJobRepository;
+    /// use app::use_cases::job_control::FailInterruptedJobs;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let repo = InMemoryJobRepository::default();
+    /// let queued = JobId::from_uuid(Uuid::from_u128(1));
+    /// let running = JobId::from_uuid(Uuid::from_u128(2));
+    /// let done = JobId::from_uuid(Uuid::from_u128(3));
+    /// repo.save(&Job::new(queued, JobKind::GenerateAudiobook)).await?;
+    /// let mut job = Job::new(running, JobKind::FinalizeAudiobook);
+    /// job.start()?;
+    /// job.advance(Progress::new(3, 10)?)?;
+    /// repo.save(&job).await?;
+    /// let mut job = Job::new(done, JobKind::ExtractBook);
+    /// job.start()?;
+    /// job.succeed()?;
+    /// repo.save(&job).await?;
+    ///
+    /// let failed = FailInterruptedJobs::new(&repo).run_all("the server restarted").await?;
+    ///
+    /// assert_eq!(failed, vec![queued, running]);
+    /// for id in [queued, running] {
+    ///     assert_eq!(
+    ///         repo.get(id).await?.unwrap().state(),
+    ///         &JobState::Failed { reason: "the server restarted".to_owned() }
+    ///     );
+    /// }
+    /// assert_eq!(repo.get(done).await?.unwrap().state(), &JobState::Succeeded);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn run_all(&self, reason: &str) -> Result<Vec<JobId>, JobRepositoryError> {
+        let mut ids: Vec<JobId> = self
+            .repo
+            .list()
+            .await?
+            .into_iter()
+            .map(|record| record.job)
+            .filter(|job| matches!(job.state(), JobState::Queued | JobState::Running { .. }))
+            .map(|job| job.id())
+            .collect();
+        ids.sort();
+        let mut failed = Vec::with_capacity(ids.len());
+        for id in ids {
+            if self.run(id, reason).await? {
+                failed.push(id);
+            }
+        }
+        Ok(failed)
+    }
+
+    /// Fails the job with `id` with `reason` if it is `Queued` or `Running`;
+    /// returns whether it did. A missing or finished job is left alone.
+    ///
+    /// # Errors
+    /// [`JobRepositoryError`] if the backing store fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::ids::JobId;
+    /// use domain::job::{Job, JobKind, JobState};
+    /// use uuid::Uuid;
+    /// use app::ports::jobs::JobRepository;
+    /// use app::testing::InMemoryJobRepository;
+    /// use app::use_cases::job_control::FailInterruptedJobs;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let repo = InMemoryJobRepository::default();
+    /// let id = JobId::from_uuid(Uuid::nil());
+    /// let mut job = Job::new(id, JobKind::GenerateAudiobook);
+    /// job.start()?;
+    /// repo.save(&job).await?;
+    ///
+    /// let fail = FailInterruptedJobs::new(&repo);
+    /// assert!(fail.run(id, "the job crashed").await?);
+    /// // Already failed, so a second call changes nothing.
+    /// assert!(!fail.run(id, "again").await?);
+    /// assert_eq!(
+    ///     repo.get(id).await?.unwrap().state(),
+    ///     &JobState::Failed { reason: "the job crashed".to_owned() }
+    /// );
+    /// // A missing job is not an error.
+    /// assert!(!fail.run(JobId::from_uuid(Uuid::from_u128(9)), "gone").await?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn run(&self, id: JobId, reason: &str) -> Result<bool, JobRepositoryError> {
+        let Some(mut job) = self.repo.get(id).await? else {
+            return Ok(false);
+        };
+        if matches!(job.state(), JobState::Queued) && job.start().is_err() {
+            return Ok(false);
+        }
+        if job.fail(reason.to_owned()).is_err() {
+            // Already finished.
+            return Ok(false);
+        }
+        self.repo.save(&job).await?;
+        Ok(true)
     }
 }
 

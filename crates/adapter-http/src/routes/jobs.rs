@@ -670,7 +670,7 @@ pub async fn create_job(
             let state = state.clone();
             let default_concurrency = state.default_concurrency;
             let segment_limits = state.segment_limits;
-            tokio::spawn(async move {
+            state.worker.clone().submit(job_id, async move {
                 let result = RunGenerateAudiobook::new(
                     state.store.clone(),
                     state.store.clone(),
@@ -739,7 +739,7 @@ pub async fn create_job(
                     .await?;
 
             let state = state.clone();
-            tokio::spawn(async move {
+            state.worker.clone().submit(job_id, async move {
                 let result = RunFinalizeAudiobook::new(
                     state.store.clone(),
                     state.store.clone(),
@@ -809,7 +809,7 @@ pub async fn create_job(
 
             let state = state.clone();
             let default_concurrency = state.default_concurrency;
-            tokio::spawn(async move {
+            state.worker.clone().submit(job_id, async move {
                 let result = RunRegenerateSegments::new(
                     state.store.clone(),
                     state.store.clone(),
@@ -954,7 +954,7 @@ pub async fn create_job(
             let state = state.clone();
             let default_concurrency = state.default_concurrency;
             let segment_limits = state.segment_limits;
-            tokio::spawn(async move {
+            state.worker.clone().submit(job_id, async move {
                 let result = RunGenerateAudiobook::new(
                     state.store.clone(),
                     state.store.clone(),

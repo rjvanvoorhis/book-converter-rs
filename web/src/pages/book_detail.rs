@@ -22,7 +22,7 @@ use crate::components::{
     Alert, AnalysisBadge, Badge, ErrorBanner, FinalizedBadge, Glyph, Icon, IconSize, LibraryBadge,
     NewChaptersBadge, ProgressBar, Tone,
 };
-use crate::pages::transcript_action::TranscriptAction as RowAction;
+use crate::pages::transcript_action::{TranscriptAction as RowAction, QUEUED_LABEL};
 
 /// Runs one `update_book` job and returns its report, or the message (and
 /// tone) to show instead.
@@ -482,12 +482,15 @@ pub fn BookDetail() -> impl IntoView {
     // ("Narrating new chapters", "Finalizing", "Sending to the library").
     let row_job = RwSignal::new(None::<(String, &'static str)>);
     let row_progress = RwSignal::new((0_u32, 0_u32));
+    // The row's job is waiting behind other jobs on the server's worker.
+    let row_queued = RwSignal::new(false);
     let row_message = RwSignal::new(None::<(Tone, String)>);
 
     let run_row_job = move |transcript_id: String, label: &'static str, request: CreateJob| {
         let is_publish = matches!(request, CreateJob::PublishAudiobook { .. });
         row_job.set(Some((transcript_id, label)));
         row_progress.set((0, 0));
+        row_queued.set(false);
         row_message.set(None);
         spawn_local(async move {
             let job = match create_job(&request).await {
@@ -499,6 +502,7 @@ pub fn BookDetail() -> impl IntoView {
                 }
             };
             let outcome = await_job_with(&job.id, |status| {
+                row_queued.set(matches!(status, JobStatus::Queued));
                 if let JobStatus::Running { completed, total } = status {
                     if *total != 0 {
                         row_progress.set((*completed, *total));
@@ -507,6 +511,7 @@ pub fn BookDetail() -> impl IntoView {
             })
             .await;
             row_job.set(None);
+            row_queued.set(false);
             row_progress.set((0, 0));
             match outcome {
                 Ok(finished) => match finished.status {
@@ -996,7 +1001,11 @@ pub fn BookDetail() -> impl IntoView {
                                                                 {move || if is_running_this() {
                                                                     view! {
                                                                         <Icon glyph=Glyph::Spinner size=IconSize::Sm />
-                                                                        {format!("{}…", action.job_label())}
+                                                                        {move || if row_queued.get() {
+                                                                            format!("{QUEUED_LABEL}…")
+                                                                        } else {
+                                                                            format!("{}…", action.job_label())
+                                                                        }}
                                                                     }.into_any()
                                                                 } else {
                                                                     view! {
@@ -1044,7 +1053,7 @@ pub fn BookDetail() -> impl IntoView {
                                 </tbody>
                             </table>
                         </div>
-                        <Show when=move || row_job.get().is_some()>
+                        <Show when=move || row_job.get().is_some() && !row_queued.get()>
                             <ProgressBar
                                 completed=Signal::derive(move || row_progress.get().0)
                                 total=Signal::derive(move || row_progress.get().1)

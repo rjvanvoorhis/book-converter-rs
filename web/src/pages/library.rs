@@ -23,7 +23,7 @@ use crate::components::{
     IconSize, MenuAction, MenuButton, MenuOption, MenuSelect, ProgressBar, Tag, Tone,
 };
 use crate::pages::library_ebooks::WaitingEbooks;
-use crate::pages::transcript_action::TranscriptAction;
+use crate::pages::transcript_action::{TranscriptAction, QUEUED_LABEL};
 
 /// The series filter's value for "books in no series".
 const NO_SERIES: &str = "__none__";
@@ -198,6 +198,7 @@ fn action_cell(
                 </button>
                 {move || {
                     progress()
+                        .filter(|(label, _, _)| *label != QUEUED_LABEL)
                         .map(|(label, completed, total)| {
                             view! { <ProgressBar completed=completed total=total label=label /> }
                         })
@@ -577,20 +578,22 @@ pub fn Library() -> impl IntoView {
         let title = book.title;
         let set_progress = {
             let book_id = book_id.clone();
-            move |completed: u32, total: u32| {
+            move |label: &'static str, completed: u32, total: u32| {
                 running.update(|r| {
                     r.insert(book_id.clone(), (label, completed, total));
                 });
             }
         };
-        set_progress(0, 0);
+        set_progress(label, 0, 0);
         action_message.set(None);
         spawn_local(async move {
             let outcome = match create_job(&action.request(transcript)).await {
-                Ok(job) => await_job_with(&job.id, |status| {
-                    if let JobStatus::Running { completed, total } = status {
-                        set_progress(*completed, *total);
+                Ok(job) => await_job_with(&job.id, |status| match status {
+                    JobStatus::Queued => set_progress(QUEUED_LABEL, 0, 0),
+                    JobStatus::Running { completed, total } => {
+                        set_progress(label, *completed, *total);
                     }
+                    _ => {}
                 })
                 .await
                 .map_err(|e| format!("failed to check job status: {e}")),

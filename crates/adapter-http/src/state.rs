@@ -45,6 +45,7 @@ use crate::{
         VoiceSampleStoreHandle,
     },
     ids::RandomIds,
+    worker::JobWorker,
 };
 
 /// What a succeeded job actually produced, as a HATEOAS link a client can
@@ -136,6 +137,9 @@ pub struct AppState {
     pub engines: Arc<InMemoryEngineRegistry>,
     pub voices: Arc<InMemoryVoiceCatalog>,
     pub queue: Arc<InMemoryJobQueue>,
+    /// Runs the heavy jobs (generate, extend, regenerate, finalize) one at
+    /// a time, in order; see [`crate::worker`].
+    pub worker: JobWorker,
     pub results: JobResults,
     pub ids: RandomIds,
     pub default_concurrency: NonZeroUsize,
@@ -197,8 +201,10 @@ impl AppState {
         De: SpeakerDetector + Send + Sync + 'static,
         Pr: AudioProcessor + Send + Sync + 'static,
     {
+        let store = StoreHandle(Arc::new(store));
         Self {
-            store: StoreHandle(Arc::new(store)),
+            worker: JobWorker::new(store.clone()),
+            store,
             clips: ClipStoreHandle(Arc::new(clips)),
             samples: VoiceSampleStoreHandle(Arc::new(samples)),
             writer: M4bWriterHandle(Arc::new(writer)),

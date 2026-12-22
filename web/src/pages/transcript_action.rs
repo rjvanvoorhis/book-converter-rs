@@ -4,6 +4,10 @@
 
 use crate::api::jobs::CreateJob;
 
+/// What an action's button says while its job waits behind other jobs on
+/// the server's worker (shown as "Queued…", with no progress bar).
+pub const QUEUED_LABEL: &str = "Queued";
+
 /// The one next step a generated audiobook offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscriptAction {

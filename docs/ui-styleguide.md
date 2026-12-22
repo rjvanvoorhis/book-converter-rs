@@ -587,8 +587,10 @@ its m4b is missing or stale; then, with a library configured, "Send to
 library" (nothing confirmed in the library, or its own copy missing) or
 "Replace in library" (another transcript is). Nothing for a book already in
 the library or whose library can't be asked. While the job runs the button
-holds a spinner and a `ProgressBar` sits under it; the outcome is an `Alert`
-above the table.
+holds a spinner and a `ProgressBar` sits under it; while the job waits behind
+other jobs on the server's worker the button reads "Queued…" with no bar (the
+book page's row actions do the same). The outcome is an `Alert` above the
+table.
 
 The Library concept has no "not in library" badge: the "Send to library"
 action is that state's indicator, and each library state has exactly one.

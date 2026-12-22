@@ -31,6 +31,7 @@ pub mod ids;
 pub mod parse;
 pub mod routes;
 pub mod state;
+pub mod worker;
 
 use axum::{
     Router,
