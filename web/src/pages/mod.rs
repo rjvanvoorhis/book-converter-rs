@@ -8,3 +8,4 @@ pub mod narration;
 pub mod series_detail;
 pub mod speakers;
 pub mod styleguide;
+mod transcript_action;

@@ -22,59 +22,7 @@ use crate::components::{
     Alert, AnalysisBadge, Badge, ErrorBanner, FinalizedBadge, Glyph, Icon, IconSize, LibraryBadge,
     NewChaptersBadge, ProgressBar, Tone,
 };
-
-/// The one next step a generated audiobook's row offers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RowAction {
-    Narrate,
-    Finalize,
-    Send,
-    Replace,
-}
-
-impl RowAction {
-    fn button_label(self) -> &'static str {
-        match self {
-            Self::Narrate => "Narrate new chapters",
-            Self::Finalize => "Finalize",
-            Self::Send => "Send to library",
-            Self::Replace => "Replace in library",
-        }
-    }
-
-    /// What the progress bar says while the job runs.
-    fn job_label(self) -> &'static str {
-        match self {
-            Self::Narrate => "Narrating new chapters",
-            Self::Finalize => "Finalizing",
-            Self::Send | Self::Replace => "Sending to the library",
-        }
-    }
-
-    /// The confirm shown first, as on the audit page; `None` runs at once.
-    fn confirm_message(self, first_finalize: bool, in_library: bool) -> Option<&'static str> {
-        match self {
-            Self::Narrate | Self::Send => None,
-            Self::Finalize if first_finalize => Some(
-                "Finalize this audiobook? Each segment's audio is deleted afterwards, \
-                 so segments can no longer be played, analyzed, or regenerated.",
-            ),
-            Self::Finalize if in_library => Some(
-                "Finalize the changes to this audiobook? \
-                 The new chapters' segment audio is deleted afterwards. \
-                 The copy in your library is replaced.",
-            ),
-            Self::Finalize => Some(
-                "Finalize the changes to this audiobook? \
-                 The new chapters' segment audio is deleted afterwards.",
-            ),
-            Self::Replace => Some(
-                "Replace the version in your library with this one? \
-                 The other version's audio comes back to this computer.",
-            ),
-        }
-    }
-}
+use crate::pages::transcript_action::TranscriptAction as RowAction;
 
 /// Runs one `update_book` job and returns its report, or the message (and
 /// tone) to show instead.
@@ -591,24 +539,10 @@ pub fn BookDetail() -> impl IntoView {
     // Confirms where the audit page does, then starts the row's job.
     let run_row_action =
         move |transcript_id: String, action: RowAction, first_finalize: bool, in_library: bool| {
-            if let Some(message) = action.confirm_message(first_finalize, in_library) {
-                if !window().confirm_with_message(message).unwrap_or(false) {
-                    return;
-                }
+            if !action.confirmed(first_finalize, in_library) {
+                return;
             }
-            let request = match action {
-                RowAction::Narrate => CreateJob::ExtendTranscript {
-                    transcript: transcript_id.clone(),
-                },
-                RowAction::Finalize => CreateJob::FinalizeAudiobook {
-                    transcript: transcript_id.clone(),
-                },
-                RowAction::Send | RowAction::Replace => CreateJob::PublishAudiobook {
-                    transcript: transcript_id.clone(),
-                    series: None,
-                    replace: action == RowAction::Replace,
-                },
-            };
+            let request = action.request(transcript_id.clone());
             run_row_job(transcript_id, action.job_label(), request);
         };
 

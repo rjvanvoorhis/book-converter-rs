@@ -1523,9 +1523,9 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
   that would deserialize the whole transcripts table once per book.
   `SqliteStore` implements it by deserializing only the row's header fields
   (serde skips `segments` unparsed into any type). The API reports facts,
-  not a stage: summarizing them as one "furthest step" badge is the web
-  client's presentation choice (`BookSummary::stage`, mapped in the UI's
-  status vocabulary). Series membership stays on the series resource; the
+  not a stage: summarizing them as one badge (where the book's latest
+  transcript stands) is the web client's presentation choice
+  (`BookSummary::stage`, mapped in the UI's status vocabulary). Series membership stays on the series resource; the
   page joins the two client-side.
 
 - **The books listing is paged and answered from stored summaries; nothing

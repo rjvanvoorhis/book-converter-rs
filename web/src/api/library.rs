@@ -81,9 +81,9 @@ pub struct BookSummary {
     pub library_work: Option<String>,
 }
 
-/// How far through the pipeline a book has got, summarizing a
-/// [`BookSummary`]'s facts as the furthest step any of its transcripts
-/// reached. Declared in pipeline order, so `Ord` compares progress.
+/// How far through the pipeline a book has got: where its latest
+/// transcript ([`BookSummary::latest`]) stands. Declared in pipeline order,
+/// so `Ord` compares progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BookStage {
     /// Extracted text only.
@@ -150,27 +150,103 @@ impl BookSummary {
         self.transcripts.iter().filter_map(|t| t.created_ms).max()
     }
 
-    /// The furthest stage this book has reached.
+    /// The book's newest transcript, which the Library page summarizes:
+    /// the one generated last, by `created_ms`. Transcripts generated
+    /// before the server recorded times count as older than any dated one,
+    /// and among equals the last listed wins. Earlier transcripts are
+    /// acted on from the book page.
     #[must_use]
-    pub fn stage(&self) -> BookStage {
-        if self.in_library.is_some() {
-            BookStage::InLibrary
-        } else if self.library == "unknown" {
-            BookStage::LibraryUnknown
-        } else if self.library == "missing" {
-            BookStage::MissingFromLibrary
-        } else if self.transcripts.iter().any(BookTranscript::has_current_m4b) {
-            BookStage::Finalized
-        } else if self.transcripts.iter().any(|t| t.m4b_revision.is_some()) {
-            BookStage::StaleM4b
-        } else if !self.transcripts.is_empty() {
-            BookStage::Generated
-        } else if self.speakers_detected {
-            BookStage::SpeakersFound
-        } else {
-            BookStage::Extracted
+    pub fn latest(&self) -> Option<&BookTranscript> {
+        // `max_by_key` returns the last of equal maxima.
+        self.transcripts.iter().max_by_key(|t| t.created_ms)
+    }
+
+    /// What the library says about `transcript`'s audio, or `None` when it
+    /// is not the transcript recorded as in the library.
+    fn library_stage_of(&self, transcript: &str) -> Option<BookStage> {
+        if self.in_library.as_deref() == Some(transcript) {
+            return Some(BookStage::InLibrary);
+        }
+        if self.library_transcript.as_deref() != Some(transcript) {
+            return None;
+        }
+        match self.library.as_str() {
+            "unknown" => Some(BookStage::LibraryUnknown),
+            "missing" => Some(BookStage::MissingFromLibrary),
+            _ => None,
         }
     }
+
+    /// How far the book's [latest](Self::latest) transcript has got, or
+    /// where the book stands if it has none.
+    #[must_use]
+    pub fn stage(&self) -> BookStage {
+        let Some(latest) = self.latest() else {
+            return if self.speakers_detected {
+                BookStage::SpeakersFound
+            } else {
+                BookStage::Extracted
+            };
+        };
+        if let Some(stage) = self.library_stage_of(&latest.id) {
+            stage
+        } else if latest.has_current_m4b() {
+            BookStage::Finalized
+        } else if latest.m4b_revision.is_some() {
+            BookStage::StaleM4b
+        } else {
+            BookStage::Generated
+        }
+    }
+
+    /// The next step for the book's [latest](Self::latest) transcript, and
+    /// that transcript's id. `can_publish`: the server has an audiobook
+    /// library configured.
+    ///
+    /// Finalizing comes first whenever the m4b is missing or older than the
+    /// transcript (it also updates the library copy, if this is it). Then,
+    /// with a current m4b: send it to the library when nothing confirmed is
+    /// there, or replace another transcript's confirmed audio. Nothing when
+    /// this transcript is in the library, or when the library can't be
+    /// asked (the server refuses to publish then).
+    #[must_use]
+    pub fn next_action(&self, can_publish: bool) -> Option<(&BookTranscript, BookAction)> {
+        let latest = self.latest()?;
+        if !latest.has_current_m4b() {
+            return Some((latest, BookAction::Finalize));
+        }
+        if !can_publish {
+            return None;
+        }
+        let action = match self.library_stage_of(&latest.id) {
+            Some(BookStage::InLibrary | BookStage::LibraryUnknown) => return None,
+            Some(_) => BookAction::Send,
+            None if self.in_library.is_some() => BookAction::Replace,
+            // Another transcript recorded but unconfirmed: publishing
+            // refuses while the library can't be asked, and ignores a stale
+            // (missing) record.
+            None if self.library == "unknown" => return None,
+            None => BookAction::Send,
+        };
+        Some((latest, action))
+    }
+
+    /// Whether `transcript` is the one whose audio the library confirms.
+    #[must_use]
+    pub fn holds_in_library(&self, transcript: &str) -> bool {
+        self.in_library.as_deref() == Some(transcript)
+    }
+}
+
+/// A step the Library page can start for a book's latest transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookAction {
+    /// Write (or bring up to date) the m4b.
+    Finalize,
+    /// Publish to the library, where nothing confirmed is.
+    Send,
+    /// Publish, replacing another transcript's audio in the library.
+    Replace,
 }
 
 /// The server's largest `GET /books` page.

@@ -4,22 +4,26 @@ use leptos_router::components::A;
 use leptos_router::hooks::use_navigate;
 use leptos_router::NavigateOptions;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use wasm_bindgen::JsValue;
 
-use crate::api::jobs::{await_job, create_job, CreateJob, ExtractionSource, JobStatus};
-use crate::api::library::{
-    add_book_to_series, create_series, list_books, list_series, set_book_tags, BookStage,
-    BookSummary, Membership, Series,
+use crate::api::jobs::{
+    await_job, await_job_with, create_job, CreateJob, ExtractionSource, JobStatus,
 };
+use crate::api::library::{
+    add_book_to_series, create_series, list_books, list_series, set_book_tags, BookAction,
+    BookStage, BookSummary, Membership, Series,
+};
+use crate::api::library_ebooks::list_library_ebooks;
 use crate::api::uploads::{upload_file, upload_folder};
 use crate::api::ApiError;
 use crate::components::{
     book_stage_look, Alert, BookStageBadge, EmptyState, ErrorBanner, FilterToggle, Glyph, Icon,
-    IconSize, MenuAction, MenuButton, MenuOption, MenuSelect, Tag, Tone,
+    IconSize, MenuAction, MenuButton, MenuOption, MenuSelect, ProgressBar, Tag, Tone,
 };
 use crate::pages::library_ebooks::WaitingEbooks;
+use crate::pages::transcript_action::TranscriptAction;
 
 /// The series filter's value for "books in no series".
 const NO_SERIES: &str = "__none__";
@@ -147,6 +151,62 @@ fn toggle(filter: RwSignal<String>, value: &str) {
 }
 
 /// Adds `books` to `series` one by one, stopping at the first failure.
+/// The shared action (labels, confirms, job request) for a book's step.
+const fn transcript_action(action: BookAction) -> TranscriptAction {
+    match action {
+        BookAction::Finalize => TranscriptAction::Finalize,
+        BookAction::Send => TranscriptAction::Send,
+        BookAction::Replace => TranscriptAction::Replace,
+    }
+}
+
+/// A books-table row's Action cell: the next step for the book's latest
+/// transcript, or nothing. While its job runs, the button holds a spinner
+/// and a progress bar sits under it.
+fn action_cell(
+    book: BookSummary,
+    can_publish: RwSignal<bool>,
+    running: RwSignal<HashMap<String, (&'static str, u32, u32)>>,
+    run: impl Fn(BookSummary, String, TranscriptAction) + Copy + Send + Sync + 'static,
+) -> impl IntoView {
+    move || {
+        let (transcript, action) = book.next_action(can_publish.get())?;
+        let action = transcript_action(action);
+        let transcript = transcript.id.clone();
+        let book_id = book.id.clone();
+        let progress = move || running.with(|r| r.get(&book_id).copied());
+        let busy = progress.clone();
+        let clicked = book.clone();
+        Some(view! {
+            <div class="stack-tight">
+                <button
+                    class="btn btn-sm"
+                    disabled=move || busy().is_some()
+                    on:click=move |_| run(clicked.clone(), transcript.clone(), action)
+                >
+                    {
+                        let progress = progress.clone();
+                        move || match progress() {
+                            Some((label, _, _)) => view! {
+                                <Icon glyph=Glyph::Spinner size=IconSize::Sm />
+                                {format!("{label}\u{2026}")}
+                            }
+                                .into_any(),
+                            None => action.button_label().into_any(),
+                        }
+                    }
+                </button>
+                {move || {
+                    progress()
+                        .map(|(label, completed, total)| {
+                            view! { <ProgressBar completed=completed total=total label=label /> }
+                        })
+                }}
+            </div>
+        })
+    }
+}
+
 async fn add_books(series: &str, books: &[String]) -> Result<(), ApiError> {
     for book in books {
         add_book_to_series(series, book).await?;
@@ -489,6 +549,92 @@ pub fn Library() -> impl IntoView {
         }));
         options
     });
+
+    // --- The Action column: finalize or publish a book's latest transcript. ---
+    // Whether the server has an audiobook library configured; publishing
+    // isn't offered until it answers yes.
+    let can_publish = RwSignal::new(false);
+    spawn_local(async move {
+        if let Ok(Some(_)) = list_library_ebooks().await {
+            can_publish.set(true);
+        }
+    });
+    // Book id -> (what its job is doing, completed, total), while it runs.
+    let running = RwSignal::new(HashMap::<String, (&'static str, u32, u32)>::new());
+    let action_message = RwSignal::new(None::<(Tone, String)>);
+
+    let run_action = move |book: BookSummary, transcript: String, action: TranscriptAction| {
+        let first_finalize = book
+            .transcripts
+            .iter()
+            .find(|t| t.id == transcript)
+            .is_some_and(|t| t.m4b_revision.is_none());
+        if !action.confirmed(first_finalize, book.holds_in_library(&transcript)) {
+            return;
+        }
+        let label = action.job_label();
+        let book_id = book.id;
+        let title = book.title;
+        let set_progress = {
+            let book_id = book_id.clone();
+            move |completed: u32, total: u32| {
+                running.update(|r| {
+                    r.insert(book_id.clone(), (label, completed, total));
+                });
+            }
+        };
+        set_progress(0, 0);
+        action_message.set(None);
+        spawn_local(async move {
+            let outcome = match create_job(&action.request(transcript)).await {
+                Ok(job) => await_job_with(&job.id, |status| {
+                    if let JobStatus::Running { completed, total } = status {
+                        set_progress(*completed, *total);
+                    }
+                })
+                .await
+                .map_err(|e| format!("failed to check job status: {e}")),
+                Err(e) => Err(format!("failed to start: {e}")),
+            };
+            running.update(|r| {
+                r.remove(&book_id);
+            });
+            let message = match outcome {
+                Ok(job) => match job.status {
+                    JobStatus::Succeeded => {
+                        reload_books();
+                        let done = if action == TranscriptAction::Finalize {
+                            "finalized"
+                        } else {
+                            "sent to the library"
+                        };
+                        (Tone::Success, format!("\u{201c}{title}\u{201d} {done}."))
+                    }
+                    JobStatus::Failed { reason } => {
+                        let hint = if reason.contains("series") {
+                            " Choose a series on the book's audiobook page."
+                        } else {
+                            ""
+                        };
+                        (
+                            Tone::Danger,
+                            format!("\u{201c}{title}\u{201d} failed: {reason}{hint}"),
+                        )
+                    }
+                    JobStatus::Cancelled => {
+                        (Tone::Info, format!("\u{201c}{title}\u{201d}: cancelled."))
+                    }
+                    JobStatus::Queued | JobStatus::Running { .. } => {
+                        unreachable!(
+                            "await_job_with only returns once the job leaves Queued/Running"
+                        )
+                    }
+                },
+                Err(reason) => (Tone::Danger, format!("\u{201c}{title}\u{201d}: {reason}")),
+            };
+            action_message.set(Some(message));
+        });
+    };
 
     // --- Selection, and adding the selection to a series. ---
     let selected = RwSignal::new(BTreeSet::<String>::new());
@@ -942,6 +1088,11 @@ pub fn Library() -> impl IntoView {
                 </Show>
 
                 {move || notice.get().map(|m| view! { <Alert tone=Tone::Success message=m /> })}
+                {move || {
+                    action_message
+                        .get()
+                        .map(|(tone, message)| view! { <Alert tone=tone message=message /> })
+                }}
 
                 <Show when=move || selected.with(|s| !s.is_empty())>
                     <div class="selection-bar" role="region" aria-label="Selected books">
@@ -1036,6 +1187,7 @@ pub fn Library() -> impl IntoView {
                                     <th>"Book"</th>
                                     <th>"Series"</th>
                                     <th>"Status"</th>
+                                    <th class="col-actions">"Action"</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -1059,6 +1211,12 @@ pub fn Library() -> impl IntoView {
                                             let stage = b.stage();
                                             let generated = b.generated_ms().map(generated_label);
                                             let row_selected = is_selected.clone();
+                                            let action_cell = action_cell(
+                                                b.clone(),
+                                                can_publish,
+                                                running,
+                                                run_action,
+                                            );
                                             view! {
                                                 <tr class:is-selected=row_selected>
                                                     <td class="col-select">
@@ -1133,6 +1291,7 @@ pub fn Library() -> impl IntoView {
                                                                 })}
                                                         </div>
                                                     </td>
+                                                    <td class="col-actions">{action_cell}</td>
                                                 </tr>
                                             }
                                         })
