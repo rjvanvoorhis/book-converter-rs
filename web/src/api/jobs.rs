@@ -19,17 +19,27 @@ pub struct Job {
     pub id: String,
     pub kind: String,
     pub status: JobStatus,
-    /// Milliseconds since the Unix epoch; only `GET /jobs` carries it, and
-    /// only for jobs saved after the server started recording times.
+    /// Milliseconds since the Unix epoch, for jobs saved after the server
+    /// started recording times.
     #[serde(default)]
     pub created_ms: Option<u64>,
     #[serde(default)]
     pub finished_ms: Option<u64>,
+    /// The book the job is about, when the server knows of one.
+    #[serde(default)]
+    pub book: Option<JobBook>,
     /// What an `update_book` job found or did; absent for other kinds.
     #[serde(default)]
     pub report: Option<UpdateReport>,
     #[serde(rename = "_links")]
     pub links: Vec<Link>,
+}
+
+/// The book a [`Job`] is about.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct JobBook {
+    pub id: String,
+    pub title: String,
 }
 
 /// One chapter named in an [`UpdateReport`].

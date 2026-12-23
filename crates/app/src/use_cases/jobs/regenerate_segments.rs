@@ -28,7 +28,7 @@ use futures_util::{StreamExt, stream};
 
 use crate::ports::{
     engine::{EngineRegistry, TtsEngineError},
-    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError},
+    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError, JobSubject},
     media::{ClipStore, ClipStoreError},
     persistence::{
         PronunciationDictRepository, PronunciationDictRepositoryError, TranscriptRepository,
@@ -162,7 +162,9 @@ impl<T: TranscriptRepository, J: JobRepository, Q: JobQueue, I: IdGenerator>
 
         let id = self.ids.new_job_id();
         let job = Job::new(id, JobKind::RegenerateSegments);
-        self.jobs.save(&job).await?;
+        self.jobs
+            .save_about(&job, JobSubject::Book(transcript.book()))
+            .await?;
         self.queue.enqueue_regenerate_segments(id, params).await?;
         Ok(id)
     }

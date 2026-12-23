@@ -21,6 +21,25 @@ use crate::ports::extraction::ExtractionSource;
 #[error("job repository error: {0}")]
 pub struct JobRepositoryError(#[source] pub Box<dyn std::error::Error + Send + Sync>);
 
+/// What a job is about, as whoever starts it knows it. The repository records
+/// the book: a transcript stands for the book it narrates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobSubject {
+    /// The job works on this book.
+    Book(BookId),
+    /// The job works on this transcript, so on its book.
+    Transcript(TranscriptId),
+}
+
+/// The book a stored job is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobBook {
+    /// The book's id.
+    pub id: BookId,
+    /// The book's title.
+    pub title: String,
+}
+
 /// A stored job plus when the store recorded it. Times are milliseconds since
 /// the Unix epoch, set by the repository, not by the job: `created` when the
 /// job was first saved, `finished` when it was first saved in a finished state
@@ -34,6 +53,10 @@ pub struct JobRecord {
     pub created_ms: Option<u64>,
     /// When the job was first saved in a finished state.
     pub finished_ms: Option<u64>,
+    /// The book the job is about. `None` for a job about no book (a voice
+    /// sample), an extraction that hasn't produced its book, or a job saved
+    /// before this was recorded.
+    pub book: Option<JobBook>,
 }
 
 /// Persists and retrieves [`Job`]s.
@@ -47,6 +70,29 @@ pub trait JobRepository {
     /// [`JobRepositoryError`] if the backing store fails.
     fn save(&self, job: &Job) -> impl Future<Output = Result<(), JobRepositoryError>> + Send;
 
+    /// Like [`save`](Self::save), and also records what the job is about.
+    /// Later plain `save`s keep it. A transcript is resolved to its book now,
+    /// so the record survives the transcript's deletion; one that doesn't
+    /// exist records nothing.
+    ///
+    /// # Errors
+    /// [`JobRepositoryError`] if the backing store fails.
+    fn save_about(
+        &self,
+        job: &Job,
+        subject: JobSubject,
+    ) -> impl Future<Output = Result<(), JobRepositoryError>> + Send;
+
+    /// Returns the job with `id` with its recorded times and book, or `None`
+    /// if there isn't one.
+    ///
+    /// # Errors
+    /// [`JobRepositoryError`] if the backing store fails.
+    fn record(
+        &self,
+        id: JobId,
+    ) -> impl Future<Output = Result<Option<JobRecord>, JobRepositoryError>> + Send;
+
     /// Returns the job with `id`, or `None` if there isn't one.
     ///
     /// # Errors
@@ -56,7 +102,7 @@ pub trait JobRepository {
         id: JobId,
     ) -> impl Future<Output = Result<Option<Job>, JobRepositoryError>> + Send;
 
-    /// Returns every known job with its recorded times, in no particular
+    /// Returns every known job with its recorded times and book, in no particular
     /// order.
     ///
     /// # Errors
@@ -73,6 +119,21 @@ pub trait JobRepository {
 impl<T: JobRepository + Sync> JobRepository for &T {
     fn save(&self, job: &Job) -> impl Future<Output = Result<(), JobRepositoryError>> + Send {
         (**self).save(job)
+    }
+
+    fn save_about(
+        &self,
+        job: &Job,
+        subject: JobSubject,
+    ) -> impl Future<Output = Result<(), JobRepositoryError>> + Send {
+        (**self).save_about(job, subject)
+    }
+
+    fn record(
+        &self,
+        id: JobId,
+    ) -> impl Future<Output = Result<Option<JobRecord>, JobRepositoryError>> + Send {
+        (**self).record(id)
     }
 
     fn get(

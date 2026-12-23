@@ -38,7 +38,7 @@ use futures_util::{StreamExt, stream};
 
 use crate::ports::{
     engine::{EngineRegistry, TtsEngine, TtsEngineError, VoiceCatalog, VoiceCatalogError},
-    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError},
+    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError, JobSubject},
     media::{ClipStore, ClipStoreError},
     persistence::{
         AttributionRepository, AttributionRepositoryError, BookRepository, BookRepositoryError,
@@ -250,7 +250,7 @@ where
     /// use domain::ids::{BookId, EngineId, VoiceId};
     /// use domain::job::{JobKind, JobState};
     /// use app::ports::engine::{EngineRegistry, VoiceCatalog};
-    /// use app::ports::jobs::JobRepository;
+    /// use app::ports::jobs::{JobRepository, JobSubject};
     /// use app::ports::system::IdGenerator;
     /// use app::testing::{
     ///     FakeTtsEngine, InMemoryAttributionRepository, InMemoryBookRepository,
@@ -295,6 +295,7 @@ where
     ///
     /// let job = jobs.get(job_id).await?.unwrap();
     /// assert_eq!(job.kind(), JobKind::GenerateAudiobook);
+    /// assert_eq!(jobs.subject(job_id), Some(JobSubject::Book(book_id)));
     /// assert_eq!(job.state(), &JobState::Queued);
     /// assert_eq!(queue.generate_audiobook_params(job_id), Some(params));
     /// # Ok(())
@@ -317,7 +318,9 @@ where
 
         let id = self.ids.new_job_id();
         let job = Job::new(id, JobKind::GenerateAudiobook);
-        self.jobs.save(&job).await?;
+        self.jobs
+            .save_about(&job, JobSubject::Book(params.book))
+            .await?;
         self.queue.enqueue_generate_audiobook(id, params).await?;
         Ok(id)
     }
@@ -474,8 +477,9 @@ where
         }
 
         let id = self.ids.new_job_id();
+        let job = Job::new(id, JobKind::ExtendTranscript);
         self.jobs
-            .save(&Job::new(id, JobKind::ExtendTranscript))
+            .save_about(&job, JobSubject::Book(book.id()))
             .await?;
         self.queue.enqueue_extend_transcript(id, transcript).await?;
         Ok(id)

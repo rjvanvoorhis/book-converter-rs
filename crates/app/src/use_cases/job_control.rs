@@ -2,12 +2,12 @@
 
 use domain::{
     ids::JobId,
-    job::{Job, JobError, JobState},
+    job::{JobError, JobState},
 };
 
 use crate::ports::jobs::{JobQueue, JobQueueError, JobRecord, JobRepository, JobRepositoryError};
 
-/// Returns a single [`Job`].
+/// Returns a single [`Job`](domain::job::Job) with its recorded times and book.
 pub struct GetJob<R> {
     repo: R,
 }
@@ -40,16 +40,16 @@ impl<R: JobRepository> GetJob<R> {
     /// repo.save(&Job::new(id, JobKind::GenerateAudiobook)).await?;
     ///
     /// let job = GetJob::new(&repo).run(id).await?;
-    /// assert_eq!(job.unwrap().kind(), JobKind::GenerateAudiobook);
+    /// assert_eq!(job.unwrap().job.kind(), JobKind::GenerateAudiobook);
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn run(&self, id: JobId) -> Result<Option<Job>, JobRepositoryError> {
-        self.repo.get(id).await
+    pub async fn run(&self, id: JobId) -> Result<Option<JobRecord>, JobRepositoryError> {
+        self.repo.record(id).await
     }
 }
 
-/// Lists every known [`Job`] with its recorded times, newest first.
+/// Lists every known [`Job`](domain::job::Job) with its recorded times, newest first.
 pub struct ListJobs<R> {
     repo: R,
 }
@@ -120,7 +120,7 @@ pub enum DeleteJobError {
     Repository(#[from] JobRepositoryError),
 }
 
-/// Deletes a finished [`Job`]'s record. What the job produced is untouched.
+/// Deletes a finished [`Job`](domain::job::Job)'s record. What the job produced is untouched.
 pub struct DeleteJob<R> {
     repo: R,
 }
@@ -204,7 +204,7 @@ pub enum CancelJobError {
     Queue(#[from] JobQueueError),
 }
 
-/// Cancels a queued or running [`Job`].
+/// Cancels a queued or running [`Job`](domain::job::Job).
 pub struct CancelJob<R, Q> {
     repo: R,
     queue: Q,
@@ -217,7 +217,7 @@ impl<R: JobRepository, Q: JobQueue> CancelJob<R, Q> {
     }
 
     /// Transitions the job with `id` to [`domain::job::JobState::Cancelled`]
-    /// (see [`Job::cancel`]), persists it, and asks the queue to stop any
+    /// (see [`Job::cancel`](domain::job::Job::cancel)), persists it, and asks the queue to stop any
     /// in-flight work for it.
     ///
     /// # Errors

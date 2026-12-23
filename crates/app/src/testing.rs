@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::ports::{
     engine::{EngineRegistry, TtsEngine, TtsEngineError, VoiceCatalog, VoiceCatalogError},
-    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError},
+    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError, JobSubject},
     library::{
         LibraryCatalog, LibraryCatalogError, LibraryEbook, LibraryPublisher, LibraryPublisherError,
     },
@@ -627,10 +627,22 @@ type StoredJob = (domain::job::Job, Option<u64>, Option<u64>);
 pub struct InMemoryJobRepository {
     jobs: Mutex<BTreeMap<JobId, StoredJob>>,
     tick: Mutex<u64>,
+    subjects: Mutex<BTreeMap<JobId, JobSubject>>,
     fail_next: Mutex<bool>,
 }
 
 impl InMemoryJobRepository {
+    /// What `job` was last saved as being about. This fake knows no books,
+    /// so the records it returns always have `book: None`; tests check the
+    /// subject here instead.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn subject(&self, job: JobId) -> Option<JobSubject> {
+        self.subjects.lock().unwrap().get(&job).copied()
+    }
+
     /// Makes the next call to any [`JobRepository`] method on `self` return
     /// a [`JobRepositoryError`] instead of succeeding.
     ///
@@ -680,6 +692,23 @@ impl JobRepository for InMemoryJobRepository {
         Ok(())
     }
 
+    async fn save_about(
+        &self,
+        job: &domain::job::Job,
+        subject: JobSubject,
+    ) -> Result<(), JobRepositoryError> {
+        self.save(job).await?;
+        self.subjects.lock().unwrap().insert(job.id(), subject);
+        Ok(())
+    }
+
+    async fn record(
+        &self,
+        id: JobId,
+    ) -> Result<Option<crate::ports::jobs::JobRecord>, JobRepositoryError> {
+        Ok(self.list().await?.into_iter().find(|r| r.job.id() == id))
+    }
+
     async fn get(&self, id: JobId) -> Result<Option<domain::job::Job>, JobRepositoryError> {
         if let Some(err) = self.take_failure() {
             return Err(err);
@@ -700,6 +729,7 @@ impl JobRepository for InMemoryJobRepository {
                 job: job.clone(),
                 created_ms: *created,
                 finished_ms: *finished,
+                book: None,
             })
             .collect())
     }

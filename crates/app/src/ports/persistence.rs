@@ -164,12 +164,24 @@ pub struct BookOverview {
     pub speakers_detected: bool,
     /// Every transcript generated for it, in no particular order.
     pub transcripts: Vec<TranscriptOverview>,
+    /// Whether narration is waiting or under way for it: an unfinished
+    /// `GenerateAudiobook` or `ExtendTranscript` job.
+    pub narration_job: Option<NarrationJob>,
     /// What the app recorded about the book's audio being in the audiobook
     /// library, if anything. A claim, not a fact: the library confirms it.
     pub library_claim: Option<LibraryClaim>,
     /// The library work this book is linked to
     /// ([`LibraryLink::work`]), if any.
     pub library_work: Option<String>,
+}
+
+/// Where a book's unfinished narration job stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NarrationJob {
+    /// Waiting its turn.
+    Queued,
+    /// Running now (even if another is queued behind it).
+    Running,
 }
 
 /// What the app recorded about a book's audio being in the library.

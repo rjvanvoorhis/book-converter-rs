@@ -26,14 +26,14 @@ use axum::{
 use domain::{
     generation::{GenerateParams, Narration},
     ids::{BookId, DictId, JobId, SegmentId, SeriesId, TranscriptId},
-    job::{Job, JobKind, JobState},
+    job::{JobKind, JobState},
     publication::PublishParams,
     regeneration::{RegenerateParams, SpokenEdit, TargetEdit},
 };
 use serde::{Deserialize, Serialize};
 
 use app::{
-    ports::extraction::ExtractionSource,
+    ports::{extraction::ExtractionSource, jobs::JobRecord},
     use_cases::job_control::{CancelJob, CancelJobError, DeleteJob, DeleteJobError},
     use_cases::jobs::{
         analyze_segments::{RunAnalyzeSegments, StartAnalyzeSegments, StartAnalyzeSegmentsError},
@@ -64,7 +64,7 @@ use crate::{
     error::ApiError,
     hal::{Link, Links},
     parse,
-    state::AppState,
+    state::{AppState, JobResults},
 };
 
 fn job_kind_str(kind: JobKind) -> &'static str {
@@ -93,9 +93,17 @@ pub enum JobStatusDto {
     Cancelled,
 }
 
+/// The book a job is about.
+#[derive(Serialize)]
+pub struct JobBookDto {
+    pub id: String,
+    pub title: String,
+}
+
 /// A job resource. `created_ms`/`finished_ms` (milliseconds since the Unix
-/// epoch) are present only in `GET /jobs`' list, and only for jobs the store
-/// recorded times for; `GET /jobs/{id}` and `PATCH` omit them.
+/// epoch) are present only for jobs the store recorded times for, and `book`
+/// only for a job known to be about one: not a voice sample, nor an
+/// extraction that hasn't produced its book.
 #[derive(Serialize)]
 pub struct JobDto {
     pub id: String,
@@ -105,6 +113,8 @@ pub struct JobDto {
     pub created_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub book: Option<JobBookDto>,
     /// What an `update_book` job found, once it has finished. Kept in memory
     /// only, so it is gone after a restart.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -113,11 +123,8 @@ pub struct JobDto {
     pub links: Links,
 }
 
-fn job_dto(
-    job: &Job,
-    result: Option<crate::state::Link>,
-    report: Option<serde_json::Value>,
-) -> JobDto {
+fn job_dto(record: &JobRecord, results: &JobResults) -> JobDto {
+    let job = &record.job;
     let href = format!("/jobs/{}", job.id());
     let mut links = vec![Link::get("self", href.clone())];
     if matches!(job.state(), JobState::Queued | JobState::Running { .. }) {
@@ -125,7 +132,7 @@ fn job_dto(
     } else {
         links.push(Link::new("delete", href, "DELETE"));
     }
-    if let Some(result) = result {
+    if let Some(result) = results.get(job.id()) {
         links.push(Link::get(result.rel, result.href));
     }
 
@@ -144,9 +151,13 @@ fn job_dto(
             },
             JobState::Cancelled => JobStatusDto::Cancelled,
         },
-        created_ms: None,
-        finished_ms: None,
-        report,
+        created_ms: record.created_ms,
+        finished_ms: record.finished_ms,
+        book: record.book.as_ref().map(|book| JobBookDto {
+            id: book.id.to_string(),
+            title: book.title.clone(),
+        }),
+        report: results.report(job.id()),
         links: Links(links),
     }
 }
@@ -161,16 +172,7 @@ pub async fn list_jobs(
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let dtos = jobs
         .iter()
-        .map(|record| {
-            let mut dto = job_dto(
-                &record.job,
-                state.results.get(record.job.id()),
-                state.results.report(record.job.id()),
-            );
-            dto.created_ms = record.created_ms;
-            dto.finished_ms = record.finished_ms;
-            dto
-        })
+        .map(|record| job_dto(record, &state.results))
         .collect();
     Ok(Json(crate::hal::Collection::new(dtos, "/jobs")))
 }
@@ -185,11 +187,8 @@ pub async fn get_job(
         .run(id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    job.map(|j| {
-        let result = state.results.get(j.id());
-        Json(job_dto(&j, result, state.results.report(j.id())))
-    })
-    .ok_or_else(|| ApiError::not_found(format!("no such job: {id}")))
+    job.map(|record| Json(job_dto(&record, &state.results)))
+        .ok_or_else(|| ApiError::not_found(format!("no such job: {id}")))
 }
 
 impl From<CancelJobError> for ApiError {
@@ -258,8 +257,7 @@ pub async fn update_job(
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found(format!("no such job: {id}")))?;
-    let result = state.results.get(job.id());
-    Ok(Json(job_dto(&job, result, state.results.report(job.id()))))
+    Ok(Json(job_dto(&job, &state.results)))
 }
 
 #[derive(Deserialize)]
@@ -596,8 +594,7 @@ pub(crate) async fn fetch_job_dto(state: &AppState, id: JobId) -> Result<JobDto,
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::internal(format!("job {id} vanished immediately after Start")))?;
-    let result = state.results.get(job.id());
-    Ok(job_dto(&job, result, state.results.report(job.id())))
+    Ok(job_dto(&job, &state.results))
 }
 
 /// `POST /jobs`

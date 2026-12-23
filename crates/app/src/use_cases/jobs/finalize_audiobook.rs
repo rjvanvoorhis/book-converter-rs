@@ -23,7 +23,7 @@ use domain::{
 };
 
 use crate::ports::{
-    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError},
+    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError, JobSubject},
     library::{LibraryPublisher, LibraryPublisherError},
     media::{
         ClipStore, ClipStoreError, M4bBase, M4bWriter, M4bWriterError, MuxClip, MuxControl,
@@ -78,7 +78,7 @@ impl<J: JobRepository, Q: JobQueue, I: IdGenerator> StartFinalizeAudiobook<J, Q,
     /// use domain::ids::TranscriptId;
     /// use domain::job::{JobKind, JobState};
     /// use uuid::Uuid;
-    /// use app::ports::jobs::JobRepository;
+    /// use app::ports::jobs::{JobRepository, JobSubject};
     /// use app::testing::{InMemoryJobQueue, InMemoryJobRepository, SequentialIds};
     /// use app::use_cases::jobs::finalize_audiobook::StartFinalizeAudiobook;
     ///
@@ -93,6 +93,7 @@ impl<J: JobRepository, Q: JobQueue, I: IdGenerator> StartFinalizeAudiobook<J, Q,
     ///
     /// let job = jobs.get(job_id).await?.unwrap();
     /// assert_eq!(job.kind(), JobKind::FinalizeAudiobook);
+    /// assert_eq!(jobs.subject(job_id), Some(JobSubject::Transcript(transcript)));
     /// assert_eq!(job.state(), &JobState::Queued);
     /// assert_eq!(queue.finalize_audiobook_transcript(job_id), Some(transcript));
     /// # Ok(())
@@ -104,7 +105,9 @@ impl<J: JobRepository, Q: JobQueue, I: IdGenerator> StartFinalizeAudiobook<J, Q,
     ) -> Result<JobId, StartFinalizeAudiobookError> {
         let id = self.ids.new_job_id();
         let job = Job::new(id, JobKind::FinalizeAudiobook);
-        self.jobs.save(&job).await?;
+        self.jobs
+            .save_about(&job, JobSubject::Transcript(transcript))
+            .await?;
         self.queue
             .enqueue_finalize_audiobook(id, transcript)
             .await?;
@@ -744,7 +747,7 @@ mod tests {
     use super::{RunFinalizeAudiobook, RunFinalizeAudiobookError};
     use crate::{
         ports::{
-            jobs::{JobRepository, JobRepositoryError},
+            jobs::{JobRepository, JobRepositoryError, JobSubject},
             media::{
                 ClipStore, M4bBase, M4bWriter, M4bWriterError, MuxClip, MuxControl, MuxProgress,
             },
@@ -1138,8 +1141,23 @@ mod tests {
             self.inner.save(job).await
         }
 
+        async fn save_about(
+            &self,
+            job: &Job,
+            subject: JobSubject,
+        ) -> Result<(), JobRepositoryError> {
+            self.inner.save_about(job, subject).await
+        }
+
         async fn get(&self, id: JobId) -> Result<Option<Job>, JobRepositoryError> {
             self.inner.get(id).await
+        }
+
+        async fn record(
+            &self,
+            id: JobId,
+        ) -> Result<Option<crate::ports::jobs::JobRecord>, JobRepositoryError> {
+            self.inner.record(id).await
         }
 
         async fn list(&self) -> Result<Vec<crate::ports::jobs::JobRecord>, JobRepositoryError> {

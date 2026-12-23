@@ -65,6 +65,10 @@ pub struct BookSummary {
     pub words: usize,
     pub speakers_detected: bool,
     pub transcripts: Vec<BookTranscript>,
+    /// `queued` or `running` while a job to generate an audiobook of the
+    /// book, or to narrate its new chapters, is unfinished.
+    #[serde(default)]
+    pub narration_job: Option<String>,
     /// The transcript whose audio is in the audiobook library, only when
     /// the library itself confirms it.
     pub in_library: Option<String>,
@@ -81,8 +85,9 @@ pub struct BookSummary {
     pub library_work: Option<String>,
 }
 
-/// How far through the pipeline a book has got: where its latest
-/// transcript ([`BookSummary::latest`]) stands. Declared in pipeline order,
+/// How far through the pipeline a book has got: whether narration is queued
+/// or under way, else where its latest transcript ([`BookSummary::latest`])
+/// stands. Declared in pipeline order,
 /// so `Ord` compares progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BookStage {
@@ -90,6 +95,10 @@ pub enum BookStage {
     Extracted,
     /// Speakers detected, nothing generated.
     SpeakersFound,
+    /// A narration job is waiting its turn.
+    Queued,
+    /// A narration job is running.
+    Generating,
     /// At least one transcript, no m4b.
     Generated,
     /// The only m4b(s) predate the transcript's latest edits.
@@ -108,9 +117,11 @@ pub enum BookStage {
 
 impl BookStage {
     /// Every stage, in pipeline order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Extracted,
         Self::SpeakersFound,
+        Self::Queued,
+        Self::Generating,
         Self::Generated,
         Self::StaleM4b,
         Self::Finalized,
@@ -125,6 +136,8 @@ impl BookStage {
         match self {
             Self::Extracted => "extracted",
             Self::SpeakersFound => "speakers",
+            Self::Queued => "queued",
+            Self::Generating => "generating",
             Self::Generated => "generated",
             Self::StaleM4b => "stale",
             Self::Finalized => "finalized",
@@ -177,10 +190,16 @@ impl BookSummary {
         }
     }
 
-    /// How far the book's [latest](Self::latest) transcript has got, or
-    /// where the book stands if it has none.
+    /// Whether narration is queued or running for the book; if not, how far
+    /// its [latest](Self::latest) transcript has got, or where the book
+    /// stands if it has none.
     #[must_use]
     pub fn stage(&self) -> BookStage {
+        match self.narration_job.as_deref() {
+            Some("queued") => return BookStage::Queued,
+            Some("running") => return BookStage::Generating,
+            _ => {}
+        }
         let Some(latest) = self.latest() else {
             return if self.speakers_detected {
                 BookStage::SpeakersFound

@@ -10,7 +10,7 @@ use domain::{
 
 use crate::ports::{
     extraction::{DetectedAttribution, SpeakerDetector, SpeakerDetectorError},
-    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError},
+    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError, JobSubject},
     persistence::{
         AttributionRepository, AttributionRepositoryError, BookRepository, BookRepositoryError,
     },
@@ -58,7 +58,7 @@ impl<J: JobRepository, Q: JobQueue, I: IdGenerator> StartExtractSpeakers<J, Q, I
     /// use domain::ids::BookId;
     /// use domain::job::{JobKind, JobState};
     /// use uuid::Uuid;
-    /// use app::ports::jobs::JobRepository;
+    /// use app::ports::jobs::{JobRepository, JobSubject};
     /// use app::testing::{InMemoryJobQueue, InMemoryJobRepository, SequentialIds};
     /// use app::use_cases::jobs::extract_speakers::StartExtractSpeakers;
     ///
@@ -73,6 +73,7 @@ impl<J: JobRepository, Q: JobQueue, I: IdGenerator> StartExtractSpeakers<J, Q, I
     ///
     /// let job = jobs.get(job_id).await?.unwrap();
     /// assert_eq!(job.kind(), JobKind::ExtractSpeakers);
+    /// assert_eq!(jobs.subject(job_id), Some(JobSubject::Book(book)));
     /// assert_eq!(job.state(), &JobState::Queued);
     /// assert_eq!(queue.extract_speakers_book(job_id), Some(book));
     /// # Ok(())
@@ -81,7 +82,7 @@ impl<J: JobRepository, Q: JobQueue, I: IdGenerator> StartExtractSpeakers<J, Q, I
     pub async fn run(&self, book: BookId) -> Result<JobId, StartExtractSpeakersError> {
         let id = self.ids.new_job_id();
         let job = Job::new(id, JobKind::ExtractSpeakers);
-        self.jobs.save(&job).await?;
+        self.jobs.save_about(&job, JobSubject::Book(book)).await?;
         self.queue.enqueue_extract_speakers(id, book).await?;
         Ok(id)
     }

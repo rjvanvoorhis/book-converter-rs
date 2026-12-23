@@ -55,7 +55,7 @@ use app::ports::{
         BookExtractor, BookExtractorError, DetectedAttribution, ExtractedBook, ExtractionSource,
         SpeakerDetector, SpeakerDetectorError,
     },
-    jobs::{JobRecord, JobRepository, JobRepositoryError},
+    jobs::{JobRecord, JobRepository, JobRepositoryError, JobSubject},
     library::{
         LibraryCatalog, LibraryCatalogError, LibraryEbook, LibraryPublisher, LibraryPublisherError,
     },
@@ -106,6 +106,12 @@ pub trait DynStore: Send + Sync {
     async fn delete_transcript(&self, id: TranscriptId) -> Result<(), TranscriptRepositoryError>;
 
     async fn save_job(&self, job: &Job) -> Result<(), JobRepositoryError>;
+    async fn save_job_about(
+        &self,
+        job: &Job,
+        subject: JobSubject,
+    ) -> Result<(), JobRepositoryError>;
+    async fn job_record(&self, id: JobId) -> Result<Option<JobRecord>, JobRepositoryError>;
     async fn get_job(&self, id: JobId) -> Result<Option<Job>, JobRepositoryError>;
     async fn list_jobs(&self) -> Result<Vec<JobRecord>, JobRepositoryError>;
     async fn delete_job(&self, id: JobId) -> Result<(), JobRepositoryError>;
@@ -272,6 +278,18 @@ where
 
     async fn save_job(&self, job: &Job) -> Result<(), JobRepositoryError> {
         JobRepository::save(self, job).await
+    }
+
+    async fn save_job_about(
+        &self,
+        job: &Job,
+        subject: JobSubject,
+    ) -> Result<(), JobRepositoryError> {
+        JobRepository::save_about(self, job, subject).await
+    }
+
+    async fn job_record(&self, id: JobId) -> Result<Option<JobRecord>, JobRepositoryError> {
+        JobRepository::record(self, id).await
     }
 
     async fn get_job(&self, id: JobId) -> Result<Option<Job>, JobRepositoryError> {
@@ -518,6 +536,14 @@ impl TranscriptRepository for StoreHandle {
 impl JobRepository for StoreHandle {
     async fn save(&self, job: &Job) -> Result<(), JobRepositoryError> {
         self.0.save_job(job).await
+    }
+
+    async fn save_about(&self, job: &Job, subject: JobSubject) -> Result<(), JobRepositoryError> {
+        self.0.save_job_about(job, subject).await
+    }
+
+    async fn record(&self, id: JobId) -> Result<Option<JobRecord>, JobRepositoryError> {
+        self.0.job_record(id).await
     }
 
     async fn get(&self, id: JobId) -> Result<Option<Job>, JobRepositoryError> {

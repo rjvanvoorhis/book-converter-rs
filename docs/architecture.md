@@ -2008,6 +2008,25 @@ See `CLAUDE.md` for the dependency rules. Planned crates: `domain`, `app`,
   - Cancelling a running heavy job still stops it at its next progress
     report, after which the worker moves on.
 
+- **A stored job records the book it is about; `Job` still doesn't.** For
+  queueing many generations at once: the jobs page names each job's book, and
+  the Library page has Queued and Generating statuses.
+  - `JobRepository::save_about(job, JobSubject)` is `save` plus what the job
+    is about, a book or a transcript. Every `Start*` that knows one calls it;
+    `RunExtractBook` calls it on success, when its book first exists. The
+    store resolves a transcript to its book at that moment, so the record
+    outlives a deleted transcript. `domain::job::Job` is unchanged.
+  - `JobRecord` gained `book` (id and title). The title is joined when read,
+    from an index holding only ids and titles, never from the book's row.
+    `GetJob` now returns a `JobRecord`, so `GET /jobs/{id}` carries `book`
+    and the times, as `GET /jobs` does.
+  - `BookOverview::narration_job` (`queued`/`running`, from the book's
+    unfinished `GenerateAudiobook`/`ExtendTranscript` jobs) is on each
+    `GET /books` item. Filtering stays in the browser (open question #10).
+    Other queued kinds (finalize, regenerate) don't change a book's status.
+  - Jobs saved before this have no book, and nothing is backfilled: their
+    parameters were never stored.
+
 ## Open questions
 
 1. Before finalize, a regenerated segment's old clip is orphaned on disk,

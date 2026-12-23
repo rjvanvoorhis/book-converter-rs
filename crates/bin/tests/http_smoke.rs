@@ -484,6 +484,8 @@ async fn extract_generate_and_finalize_an_epub_over_http() {
         .expect("the extract job is listed");
     assert!(listed["created_ms"].is_u64());
     assert!(listed["finished_ms"].is_u64());
+    assert_eq!(listed["book"]["id"], book_id);
+    assert_eq!(finished["book"]["title"], "HTTP Smoke Test Book");
     assert!(
         listed["_links"]
             .as_array()
@@ -515,10 +517,13 @@ async fn extract_generate_and_finalize_an_epub_over_http() {
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(created["book"]["id"], book_id);
+    assert_eq!(created["book"]["title"], "HTTP Smoke Test Book");
     let generate_job_id = created["id"].as_str().unwrap().to_owned();
 
     let finished = await_job(&router, &generate_job_id).await;
     assert_eq!(finished["status"]["status"], "succeeded");
+    assert_eq!(finished["book"]["id"], book_id);
     let transcript_href = result_href(&finished, "transcript").to_owned();
 
     let (status, transcript) = send(&router, "GET", &transcript_href, None).await;

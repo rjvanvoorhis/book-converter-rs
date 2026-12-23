@@ -5,15 +5,17 @@
 use std::num::NonZeroU32;
 
 use adapter_store::SqliteStore;
+use app::ports::jobs::{JobRepository, JobSubject};
 use app::ports::persistence::{
     AttributionRepository, BookOverviews, BookRepository, FinalizedAudioRepository,
-    LibraryEntryRepository, PageRequest, TranscriptRepository,
+    LibraryEntryRepository, NarrationJob, PageRequest, TranscriptRepository,
 };
 use domain::attribution::{Attribution, ContentHash};
 use domain::book::{Book, BookSource, Chapter};
 use domain::duration::Millis;
 use domain::finalized_audio::FinalizedAudio;
-use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, SegmentId, TranscriptId, VoiceId};
+use domain::ids::{BookId, ChapterIdx, ClipRef, EngineId, JobId, SegmentId, TranscriptId, VoiceId};
+use domain::job::{Job, JobKind};
 use domain::markup::Marks;
 use domain::publication::{LibraryEntry, LibraryLink};
 use domain::transcript::{Rendered, Segment, SpeakerRef, Transcript};
@@ -294,4 +296,93 @@ async fn a_database_from_before_the_summary_columns_is_filled_on_open() {
         assert!(store.find_by_book(book_id(42)).await.unwrap().is_empty());
         assert_eq!(store.list_summaries().await.unwrap().len(), 1);
     }
+}
+
+#[tokio::test]
+async fn an_overview_reports_unfinished_narration_jobs_only() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let tale = book(1, "Tale", &["Once."]);
+    BookRepository::save(&store, &tale).await.unwrap();
+    BookRepository::save(&store, &book(2, "Untouched", &["Once."]))
+        .await
+        .unwrap();
+    let narration = async || {
+        let items = BookOverviews::list(&store, page(1, 50))
+            .await
+            .unwrap()
+            .items;
+        assert_eq!(items[1].narration_job, None);
+        items[0].narration_job
+    };
+    let job = |n: u128, kind| Job::new(JobId::from_uuid(Uuid::from_u128(n)), kind);
+    let about = JobSubject::Book(tale.id());
+
+    // Another kind of job is not narration.
+    store
+        .save_about(&job(1, JobKind::ExtractSpeakers), about)
+        .await
+        .unwrap();
+    assert_eq!(narration().await, None);
+
+    let mut first = job(2, JobKind::GenerateAudiobook);
+    let mut second = job(3, JobKind::ExtendTranscript);
+    store.save_about(&first, about).await.unwrap();
+    store.save_about(&second, about).await.unwrap();
+    assert_eq!(narration().await, Some(NarrationJob::Queued));
+
+    // Running wins over one queued behind it; a plain save keeps the book.
+    first.start().unwrap();
+    JobRepository::save(&store, &first).await.unwrap();
+    assert_eq!(narration().await, Some(NarrationJob::Running));
+
+    first.succeed().unwrap();
+    JobRepository::save(&store, &first).await.unwrap();
+    assert_eq!(narration().await, Some(NarrationJob::Queued));
+
+    second.cancel().unwrap();
+    JobRepository::save(&store, &second).await.unwrap();
+    assert_eq!(narration().await, None);
+}
+
+#[tokio::test]
+async fn a_job_about_a_transcript_keeps_its_book_after_the_transcript_is_deleted() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let tale = book(1, "Tale", &["Once."]);
+    BookRepository::save(&store, &tale).await.unwrap();
+    let narrated = transcript(10, tale.id());
+    TranscriptRepository::save(&store, &narrated).await.unwrap();
+
+    let job = Job::new(
+        JobId::from_uuid(Uuid::from_u128(1)),
+        JobKind::FinalizeAudiobook,
+    );
+    store
+        .save_about(&job, JobSubject::Transcript(narrated.id()))
+        .await
+        .unwrap();
+    TranscriptRepository::delete(&store, narrated.id())
+        .await
+        .unwrap();
+
+    let record = store.record(job.id()).await.unwrap().unwrap();
+    let about = record.book.clone().unwrap();
+    assert_eq!((about.id, about.title.as_str()), (tale.id(), "Tale"));
+    assert_eq!(JobRepository::list(&store).await.unwrap(), [record]);
+
+    // A job about nothing, and one about a transcript that doesn't exist.
+    let sample = Job::new(
+        JobId::from_uuid(Uuid::from_u128(2)),
+        JobKind::GenerateSample,
+    );
+    JobRepository::save(&store, &sample).await.unwrap();
+    assert_eq!(store.record(sample.id()).await.unwrap().unwrap().book, None);
+    let stray = Job::new(
+        JobId::from_uuid(Uuid::from_u128(3)),
+        JobKind::AnalyzeSegments,
+    );
+    store
+        .save_about(&stray, JobSubject::Transcript(narrated.id()))
+        .await
+        .unwrap();
+    assert_eq!(store.record(stray.id()).await.unwrap().unwrap().book, None);
 }

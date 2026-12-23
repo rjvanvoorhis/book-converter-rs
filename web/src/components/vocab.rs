@@ -173,6 +173,8 @@ pub const fn book_stage_look(stage: BookStage) -> (Tone, Option<Glyph>, &'static
     match stage {
         BookStage::Extracted => (Tone::Neutral, None, "Not generated"),
         BookStage::SpeakersFound => (Tone::Neutral, Some(Glyph::Users), "Speakers found"),
+        BookStage::Queued => (Tone::Neutral, Some(Glyph::Clock), "Queued"),
+        BookStage::Generating => (Tone::Info, Some(Glyph::Spinner), "Generating"),
         BookStage::Generated => (Tone::Info, Some(Glyph::Waveform), "Generated"),
         BookStage::StaleM4b => (Tone::Warning, Some(Glyph::Warning), "Stale m4b"),
         BookStage::Finalized => (Tone::Success, Some(Glyph::Check), "Finalized"),

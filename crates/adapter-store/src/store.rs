@@ -14,7 +14,7 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS books (id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS transcripts (id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS jobs (
-        id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER, finished_at INTEGER
+        id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER, finished_at INTEGER, book TEXT
     );
     CREATE TABLE IF NOT EXISTS finalized_audio (id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS library_entries (id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -67,6 +67,9 @@ pub enum StoreError {
 /// JSON, and reaching them through the row means walking past all of it.
 /// A query that should stay cheap must select only the indexed columns.
 ///
+/// `books_titles` and `transcripts_books` do the same for looking one row up
+/// by id (a job's book title, a transcript's book).
+///
 /// The two `DROP`s remove the first, non-covering versions of these
 /// indexes from databases that got them.
 const INDEXES: &str = "
@@ -76,6 +79,9 @@ const INDEXES: &str = "
         ON books (title COLLATE NOCASE, id, title, author, source, chapters, words);
     CREATE INDEX IF NOT EXISTS transcripts_listing
         ON transcripts (book, id, revision, finalized);
+    CREATE INDEX IF NOT EXISTS books_titles ON books (id, title);
+    CREATE INDEX IF NOT EXISTS transcripts_books ON transcripts (id, book);
+    CREATE INDEX IF NOT EXISTS jobs_unfinished ON jobs (book) WHERE finished_at IS NULL;
 ";
 
 /// Adds each of `columns` (`name`, SQL type) that `table` lacks.
@@ -108,11 +114,15 @@ fn ensure_columns(
 /// first open after upgrading.
 fn init(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(SCHEMA)?;
-    // `jobs` gained its time columns after the table first shipped.
+    // `jobs` gained its time and book columns after the table first shipped.
     ensure_columns(
         conn,
         "jobs",
-        &[("created_at", "INTEGER"), ("finished_at", "INTEGER")],
+        &[
+            ("created_at", "INTEGER"),
+            ("finished_at", "INTEGER"),
+            ("book", "TEXT"),
+        ],
     )?;
     ensure_columns(conn, "books", crate::book::SUMMARY_COLUMNS)?;
     ensure_columns(conn, "transcripts", crate::transcript::SUMMARY_COLUMNS)?;

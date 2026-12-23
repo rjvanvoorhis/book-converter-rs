@@ -14,7 +14,7 @@ use domain::{
 };
 
 use crate::ports::{
-    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError},
+    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError, JobSubject},
     library::{LibraryPublisher, LibraryPublisherError},
     persistence::{
         BookRepository, BookRepositoryError, FinalizedAudioRepository,
@@ -261,7 +261,9 @@ where
         .await?;
         let id = self.ids.new_job_id();
         let job = Job::new(id, JobKind::PublishAudiobook);
-        self.jobs.save(&job).await?;
+        self.jobs
+            .save_about(&job, JobSubject::Transcript(params.transcript))
+            .await?;
         self.queue.enqueue_publish_audiobook(id, params).await?;
         Ok(id)
     }

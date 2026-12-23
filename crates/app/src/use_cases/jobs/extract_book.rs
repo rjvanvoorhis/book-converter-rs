@@ -11,7 +11,7 @@ use domain::{
 
 use crate::ports::{
     extraction::{BookExtractor, BookExtractorError, ExtractedChapter, ExtractionSource},
-    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError},
+    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError, JobSubject},
     persistence::{BookRepository, BookRepositoryError},
     system::IdGenerator,
 };
@@ -152,7 +152,7 @@ impl<E: BookExtractor, B: BookRepository, J: JobRepository, I: IdGenerator>
     /// ```
     /// use domain::job::{Job, JobKind, JobState};
     /// use app::ports::extraction::{ExtractedBook, ExtractedChapter, ExtractionSource};
-    /// use app::ports::jobs::JobRepository;
+    /// use app::ports::jobs::{JobRepository, JobSubject};
     /// use app::ports::persistence::BookRepository;
     /// use app::ports::system::IdGenerator;
     /// use app::testing::{FakeBookExtractor, InMemoryBookRepository, InMemoryJobRepository, SequentialIds};
@@ -182,6 +182,7 @@ impl<E: BookExtractor, B: BookRepository, J: JobRepository, I: IdGenerator>
     /// // What the source files the book under becomes its first tags.
     /// assert_eq!(book.tags(), ["Dune Series"]);
     /// assert_eq!(jobs.get(job_id).await?.unwrap().state(), &JobState::Succeeded);
+    /// assert_eq!(jobs.subject(job_id), Some(JobSubject::Book(book_id)));
     /// # Ok(())
     /// # }
     /// ```
@@ -201,10 +202,16 @@ impl<E: BookExtractor, B: BookRepository, J: JobRepository, I: IdGenerator>
         let result = self.extract_and_save(&source).await;
 
         match &result {
-            Ok(_) => job.succeed()?,
-            Err(error) => job.fail(error.to_string())?,
+            Ok(book) => {
+                job.succeed()?;
+                // The job had no book to be about until now.
+                self.jobs.save_about(&job, JobSubject::Book(*book)).await?;
+            }
+            Err(error) => {
+                job.fail(error.to_string())?;
+                self.jobs.save(&job).await?;
+            }
         }
-        self.jobs.save(&job).await?;
 
         result
     }

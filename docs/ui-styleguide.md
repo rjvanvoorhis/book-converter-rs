@@ -560,6 +560,8 @@ screens.** Add a row before inventing a status.
 | Library | recorded here, and the library can't be asked | Neutral | `Info` | Library unknown |
 | Book | extracted only | Neutral | — | Not generated |
 | Book | speakers detected, nothing generated | Neutral | `Users` | Speakers found |
+| Book | a job to narrate it is waiting its turn | Neutral | `Clock` | Queued |
+| Book | a job to narrate it is running | Info | `Spinner` | Generating |
 | Book | a transcript, no m4b | Info | `Waveform` | Generated |
 | Book | only m4bs older than their transcript | Warning | `Warning` | Stale m4b |
 | Book | a transcript with a current m4b | Success | `Check` | Finalized |
@@ -576,7 +578,9 @@ A **Book** row summarizes a whole book by its *latest* transcript (the one
 generated last; `BookSummary::latest`, `BookSummary::stage`), one badge per
 book: an older transcript in the library does not make a book with a newer,
 unfinalized one read "In library". Earlier transcripts are acted on from the
-book page. "Finalized" and "In library" reuse the transcript-level looks so
+book page. "Queued" and "Generating" come first: while a job to generate the
+book, or narrate its new chapters, is unfinished, they replace whatever its
+latest transcript would read. "Finalized" and "In library" reuse the transcript-level looks so
 a book reads the same on the Library page as on its audit page. A book with
 more than one transcript says "*N* versions" in the meta beside the badge.
 
@@ -716,7 +720,7 @@ What the migration changed, page by page:
 |---|---|
 | `library.rs` | `.page-header` with the primary action; `.stacked-form` (the inline `style=` is gone); `EmptyState` for both tabs; spinner-on-pending extraction button. Books tab: a selectable table (title, author, source `Tag`, chapter and word counts; series links; `BookStageBadge` of the latest transcript; an Action column with Finalize / Send to library / Replace in library for that transcript), a filter line (stage toggles, title/author search, Series, Source, Tag and Sort `MenuSelect`s; a book's tags as `Tag`s on a second meta line; the sort orders by title, author, word count, or when the newest audiobook was generated, and a dated book says "Generated <date>" under its badge), and a `.selection-bar` whose `MenuButton` adds the selection to a series or a new one, and a second `MenuButton` that adds a tag (an existing one or a new one) to every selected book. "Waiting for audio" tab (`library_ebooks.rs`): the audiobook library's ebooks with no audiobook, as a table with a title/author search; a row not yet imported has an "Import" `.btn-sm` (spinner and "Importing…" while its request runs), and an imported one (a book whose `library_work` is that ebook's id) links to its book and shows that book's `BookStageBadge` in place of the action. `EmptyState` both for "nothing is waiting" and for a server with no audiobook library |
 | `book_detail.rs` | `.panel-title-row` + `.step-number` for the three pipeline steps; `Badge`/`AnalysisBadge`/`FinalizedBadge` on each transcript; `ProgressBar` for generation; a table of generated audiobooks (Audiobook, Chapters, Status, Library, actions) whose one next action per row � narrate new chapters, finalize, send to / replace in library � plus download and delete run from the book page; `Icon` chevron with `aria-expanded` on chapters; an "Update from a newer copy" control with a preview `Alert` before applying; a library-work link line under the Extract panel's heading (hint text, then a "Link to library ebook" / "Change" button opening a `.stacked-form` picker; absent when no library is configured); the book's tags under the page header, each a ghost button that removes it (the tag, then `Glyph::Close`; its accessible name says "Remove the tag ..."), with an "Add a tag" inline form; `NewChaptersBadge` and a "Narrate new chapters" action on a transcript the book has outgrown |
-| `jobs.rs` | `JobBadge` + a dedicated progress column; failure reason in a meta line beside the badge, not inside it; `.table-wrap`, `.col-actions`; `EmptyState` |
+| `jobs.rs` | `JobBadge` + a dedicated progress column; a Book column linking the job's book by title ("—" for a voice sample, or a job saved before this was recorded); failure reason in a meta line beside the badge, not inside it; `.table-wrap`, `.col-actions`; `EmptyState` |
 | `audit.rs` | `Icon` play buttons; `AnalysisBadge`/`FinalizedBadge` in panel headers; `Badge` per finding; `ReviewBadge` + icon review controls; `.is-flagged` rows; `ProgressBar` for finalize; `LibraryBadge` and the "Send to library" / "Replace" action in the Finalized audio panel header (series picker in the body only when the book is in several series); download only, no whole-file playback; Finalize is withheld while the book has un-narrated chapters (a Warning `Alert` links to the book page), and reads "Finalize and update library" when the audio is in the library; segments already in the m4b are read-only one by one, so a transcript with new chapters shows the player, analysis and regenerate panel for those only |
 | `speakers.rs` | `.row` header per speaker; `Icon` buttons for rename/alias/merge; `EmptyState` |
 | `narration.rs` | `sample_button`'s `Glyph` instead of `▶ ⚠ …`; `Tag` for dict kind; `.row` markup; `EmptyState` on all three lists; `.player-bar` for the sample player; `DictEntriesEditor`'s term/pronunciation grid and segmented Respelling/IPA toggle replacing the old `term=value` textarea and IPA checkbox |

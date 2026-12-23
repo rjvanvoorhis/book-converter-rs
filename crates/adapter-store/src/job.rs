@@ -7,15 +7,13 @@
 //! transition methods (`start`/`advance`/`succeed`/`fail`/`cancel`), so
 //! [`rebuild`] does exactly that instead of needing a `from_stored`.
 
-use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use app::ports::jobs::{JobRecord, JobRepository, JobRepositoryError};
-use domain::ids::JobId;
+use app::ports::jobs::{JobBook, JobRecord, JobRepository, JobRepositoryError, JobSubject};
+use app::ports::persistence::NarrationJob;
+use domain::ids::{BookId, JobId};
 use domain::job::{Job, JobKind, JobState, Progress};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -164,8 +162,71 @@ fn now_ms() -> Result<i64, JobRepositoryError> {
     i64::try_from(ms).map_err(err)
 }
 
-impl JobRepository for SqliteStore {
-    async fn save(&self, job: &Job) -> Result<(), JobRepositoryError> {
+/// What a stored job says about its book's narration: `None` unless it is an
+/// unfinished generate or extend job.
+pub(crate) fn narration_job(json: &str) -> Result<Option<NarrationJob>, serde_json::Error> {
+    let row: JobRow = serde_json::from_str(json)?;
+    Ok(match (row.kind, row.state) {
+        (JobKindRow::GenerateAudiobook | JobKindRow::ExtendTranscript, state) => match state {
+            JobStateRow::Queued => Some(NarrationJob::Queued),
+            JobStateRow::Running { .. } => Some(NarrationJob::Running),
+            JobStateRow::Succeeded | JobStateRow::Failed { .. } | JobStateRow::Cancelled => None,
+        },
+        _ => None,
+    })
+}
+
+/// Selects [`RecordColumns`]. The title comes from the `books_titles` index,
+/// which holds it by book id, never from the book's own (huge) row.
+const SELECT_RECORDS: &str = "SELECT j.data, j.created_at, j.finished_at, b.id, b.title \
+     FROM jobs j LEFT JOIN books b INDEXED BY books_titles ON b.id = j.book";
+
+/// A job's JSON, its two times, and its book's id and title.
+type RecordColumns = (
+    String,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+);
+
+fn record_columns(row: &Row<'_>) -> rusqlite::Result<RecordColumns> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
+}
+
+fn record_from_columns(
+    (json, created, finished, book, title): RecordColumns,
+) -> Result<JobRecord, JobRepositoryError> {
+    let stored: JobRow = serde_json::from_str(&json).map_err(err)?;
+    let book = book
+        .zip(title)
+        .map(|(id, title)| {
+            let id = BookId::from_uuid(Uuid::parse_str(&id).map_err(err)?);
+            Ok::<_, JobRepositoryError>(JobBook { id, title })
+        })
+        .transpose()?;
+    Ok(JobRecord {
+        job: rebuild(stored)?,
+        created_ms: created.and_then(|ms| u64::try_from(ms).ok()),
+        finished_ms: finished.and_then(|ms| u64::try_from(ms).ok()),
+        book,
+    })
+}
+
+impl SqliteStore {
+    /// Upserts `job`, stamping its times, and records its book if `subject`
+    /// names one.
+    async fn upsert_job(
+        &self,
+        job: &Job,
+        subject: Option<JobSubject>,
+    ) -> Result<(), JobRepositoryError> {
         let json = serde_json::to_string(&JobRow::from(job)).map_err(err)?;
         let id = job.id().to_string();
         let now = now_ms()?;
@@ -174,21 +235,58 @@ impl JobRepository for SqliteStore {
             JobState::Succeeded | JobState::Failed { .. } | JobState::Cancelled
         )
         .then_some(now);
-        let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().expect("sqlite connection mutex poisoned");
+        self.with_conn(move |conn| {
+            let book: Option<String> = match subject {
+                None => None,
+                Some(JobSubject::Book(book)) => Some(book.to_string()),
+                Some(JobSubject::Transcript(transcript)) => conn
+                    .query_row(
+                        "SELECT book FROM transcripts INDEXED BY transcripts_books WHERE id = ?1",
+                        [transcript.to_string()],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten(),
+            };
             conn.execute(
-                "INSERT INTO jobs (id, data, created_at, finished_at) VALUES (?1, ?2, ?3, ?4) \
+                "INSERT INTO jobs (id, data, created_at, finished_at, book) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) \
                  ON CONFLICT(id) DO UPDATE SET \
                      data = excluded.data, \
-                     finished_at = COALESCE(jobs.finished_at, excluded.finished_at)",
-                params![id, json, now, finished],
+                     finished_at = COALESCE(jobs.finished_at, excluded.finished_at), \
+                     book = COALESCE(excluded.book, jobs.book)",
+                params![id, json, now, finished, book],
             )?;
-            Ok::<(), rusqlite::Error>(())
+            Ok(())
+        })
+        .await
+        .map_err(err)
+    }
+}
+
+impl JobRepository for SqliteStore {
+    async fn save(&self, job: &Job) -> Result<(), JobRepositoryError> {
+        self.upsert_job(job, None).await
+    }
+
+    async fn save_about(&self, job: &Job, subject: JobSubject) -> Result<(), JobRepositoryError> {
+        self.upsert_job(job, Some(subject)).await
+    }
+
+    async fn record(&self, id: JobId) -> Result<Option<JobRecord>, JobRepositoryError> {
+        self.with_conn(move |conn| {
+            Ok(conn
+                .query_row(
+                    &format!("{SELECT_RECORDS} WHERE j.id = ?1"),
+                    [id.to_string()],
+                    record_columns,
+                )
+                .optional()?)
         })
         .await
         .map_err(err)?
-        .map_err(err)
+        .map(record_from_columns)
+        .transpose()
     }
 
     async fn get(&self, id: JobId) -> Result<Option<Job>, JobRepositoryError> {
@@ -197,27 +295,18 @@ impl JobRepository for SqliteStore {
     }
 
     async fn list(&self) -> Result<Vec<JobRecord>, JobRepositoryError> {
-        type Raw = (String, Option<i64>, Option<i64>);
-        let conn = Arc::clone(&self.conn);
-        let raw: Vec<Raw> = tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<Raw>> {
-            let conn = conn.lock().expect("sqlite connection mutex poisoned");
-            let mut stmt = conn.prepare("SELECT data, created_at, finished_at FROM jobs")?;
-            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                .collect()
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(SELECT_RECORDS)?;
+            let rows = stmt
+                .query_map([], record_columns)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
         })
         .await
         .map_err(err)?
-        .map_err(err)?;
-        raw.into_iter()
-            .map(|(json, created, finished)| {
-                let stored: JobRow = serde_json::from_str(&json).map_err(err)?;
-                Ok(JobRecord {
-                    job: rebuild(stored)?,
-                    created_ms: created.and_then(|ms| u64::try_from(ms).ok()),
-                    finished_ms: finished.and_then(|ms| u64::try_from(ms).ok()),
-                })
-            })
-            .collect()
+        .into_iter()
+        .map(record_from_columns)
+        .collect()
     }
 
     async fn delete(&self, id: JobId) -> Result<(), JobRepositoryError> {

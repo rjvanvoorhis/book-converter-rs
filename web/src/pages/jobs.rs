@@ -326,6 +326,7 @@ pub fn Jobs() -> impl IntoView {
                         <thead>
                             <tr>
                                 <th>"Kind"</th>
+                                <th>"Book"</th>
                                 <th>"Created"</th>
                                 <th>"Status"</th>
                                 <th>"Progress"</th>
@@ -343,6 +344,12 @@ pub fn Jobs() -> impl IntoView {
                                         let finished = job.is_finished();
                                         let created = created_label(&job);
                                         let kind_label = job_kind_label(&job.kind);
+                                        let book = job.book.clone();
+                                        // Tells rows of one kind apart for a screen reader.
+                                        let delete_label = book.as_ref().map_or_else(
+                                            || format!("Delete job {kind_label}"),
+                                            |b| format!("Delete job {kind_label}: {}", b.title),
+                                        );
                                         let id = job.id.clone();
                                         // The reason lives beside the badge, not inside
                                         // it — a badge is scanned, a reason is read.
@@ -358,7 +365,19 @@ pub fn Jobs() -> impl IntoView {
                                         };
                                         view! {
                                             <tr>
-                                                <td>{kind_label.clone()}</td>
+                                                <td>{kind_label}</td>
+                                                <td>
+                                                    {book
+                                                        .map_or_else(
+                                                            || view! { <span class="hint">"—"</span> }.into_any(),
+                                                            |b| {
+                                                                view! {
+                                                                    <a href=format!("/books/{}", b.id)>{b.title}</a>
+                                                                }
+                                                                    .into_any()
+                                                            },
+                                                        )}
+                                                </td>
                                                 <td class="numeric">{created}</td>
                                                 <td>
                                                     <div class="stack-tight">
@@ -422,7 +441,7 @@ pub fn Jobs() -> impl IntoView {
                                                             view! {
                                                                 <button
                                                                     class="btn btn-ghost btn-icon btn-sm"
-                                                                    aria-label=format!("Delete job {kind_label}")
+                                                                    aria-label=delete_label.clone()
                                                                     on:click=move |_| on_delete(id.clone())
                                                                 >
                                                                     <Icon glyph=Glyph::Trash size=IconSize::Sm />

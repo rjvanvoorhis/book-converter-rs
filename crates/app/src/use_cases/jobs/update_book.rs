@@ -33,7 +33,7 @@ use crate::ports::{
     extraction::{
         BookExtractor, BookExtractorError, ExtractionSource, SpeakerDetector, SpeakerDetectorError,
     },
-    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError},
+    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError, JobSubject},
     media::ClipStore,
     persistence::{
         AttributionRepository, AttributionRepositoryError, BookRepository, BookRepositoryError,
@@ -124,7 +124,7 @@ impl<B: BookRepository, J: JobRepository, Q: JobQueue, I: IdGenerator> StartUpda
     /// use domain::book::{Book, BookSource, Chapter};
     /// use domain::job::{JobKind, JobState};
     /// use app::ports::extraction::ExtractionSource;
-    /// use app::ports::jobs::JobRepository;
+    /// use app::ports::jobs::{JobRepository, JobSubject};
     /// use app::ports::system::IdGenerator;
     /// use app::testing::{InMemoryBookRepository, InMemoryJobQueue, InMemoryJobRepository, SequentialIds};
     /// use app::use_cases::jobs::update_book::StartUpdateBook;
@@ -146,6 +146,7 @@ impl<B: BookRepository, J: JobRepository, Q: JobQueue, I: IdGenerator> StartUpda
     ///
     /// let job = jobs.get(job_id).await?.unwrap();
     /// assert_eq!(job.kind(), JobKind::UpdateBook);
+    /// assert_eq!(jobs.subject(job_id), Some(JobSubject::Book(book)));
     /// assert_eq!(job.state(), &JobState::Queued);
     /// assert_eq!(queue.update_book_params(job_id), Some((book, source, true)));
     /// # Ok(())
@@ -161,7 +162,8 @@ impl<B: BookRepository, J: JobRepository, Q: JobQueue, I: IdGenerator> StartUpda
             return Err(StartUpdateBookError::BookNotFound(book));
         }
         let id = self.ids.new_job_id();
-        self.jobs.save(&Job::new(id, JobKind::UpdateBook)).await?;
+        let job = Job::new(id, JobKind::UpdateBook);
+        self.jobs.save_about(&job, JobSubject::Book(book)).await?;
         self.queue
             .enqueue_update_book(id, book, source, dry_run)
             .await?;

@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 
 use app::ports::library::LibraryStanding;
-use app::ports::persistence::PageRequest;
+use app::ports::persistence::{NarrationJob, PageRequest};
 use app::use_cases::{
     audit::ListTranscriptsForBook,
     library::{
@@ -121,6 +121,10 @@ pub struct BookSummaryDto {
     pub words: u64,
     pub speakers_detected: bool,
     pub transcripts: Vec<BookTranscriptDto>,
+    /// `queued` or `running` while a job to generate an audiobook of the
+    /// book, or to narrate its new chapters, is unfinished; else absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub narration_job: Option<&'static str>,
     /// The transcript whose audio is in the audiobook library, only when
     /// the library itself confirms it.
     pub in_library: Option<String>,
@@ -160,6 +164,10 @@ fn book_summary_dto(listed: &ListedBook) -> BookSummaryDto {
         chapters: overview.chapters,
         words: overview.words,
         speakers_detected: overview.speakers_detected,
+        narration_job: overview.narration_job.map(|job| match job {
+            NarrationJob::Queued => "queued",
+            NarrationJob::Running => "running",
+        }),
         transcripts: overview
             .transcripts
             .iter()

@@ -16,7 +16,7 @@ use domain::{
 };
 
 use crate::ports::{
-    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError},
+    jobs::{JobQueue, JobQueueError, JobRepository, JobRepositoryError, JobSubject},
     media::{AudioProcessor, AudioProcessorError, ClipStore, ClipStoreError},
     persistence::{
         AnalysisRepository, AnalysisRepositoryError, TranscriptRepository,
@@ -67,7 +67,7 @@ impl<J: JobRepository, Q: JobQueue, I: IdGenerator> StartAnalyzeSegments<J, Q, I
     /// use domain::ids::TranscriptId;
     /// use domain::job::{JobKind, JobState};
     /// use uuid::Uuid;
-    /// use app::ports::jobs::JobRepository;
+    /// use app::ports::jobs::{JobRepository, JobSubject};
     /// use app::testing::{InMemoryJobQueue, InMemoryJobRepository, SequentialIds};
     /// use app::use_cases::jobs::analyze_segments::StartAnalyzeSegments;
     ///
@@ -82,6 +82,7 @@ impl<J: JobRepository, Q: JobQueue, I: IdGenerator> StartAnalyzeSegments<J, Q, I
     ///
     /// let job = jobs.get(job_id).await?.unwrap();
     /// assert_eq!(job.kind(), JobKind::AnalyzeSegments);
+    /// assert_eq!(jobs.subject(job_id), Some(JobSubject::Transcript(transcript)));
     /// assert_eq!(job.state(), &JobState::Queued);
     /// assert_eq!(queue.analyze_segments_transcript(job_id), Some(transcript));
     /// # Ok(())
@@ -90,7 +91,9 @@ impl<J: JobRepository, Q: JobQueue, I: IdGenerator> StartAnalyzeSegments<J, Q, I
     pub async fn run(&self, transcript: TranscriptId) -> Result<JobId, StartAnalyzeSegmentsError> {
         let id = self.ids.new_job_id();
         let job = Job::new(id, JobKind::AnalyzeSegments);
-        self.jobs.save(&job).await?;
+        self.jobs
+            .save_about(&job, JobSubject::Transcript(transcript))
+            .await?;
         self.queue.enqueue_analyze_segments(id, transcript).await?;
         Ok(id)
     }

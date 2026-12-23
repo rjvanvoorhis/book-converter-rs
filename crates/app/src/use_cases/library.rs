@@ -159,6 +159,7 @@ impl<O: BookOverviews, P: LibraryPublisher> ListBookOverviews<O, P> {
     ///     words: 4,
     ///     speakers_detected: false,
     ///     transcripts: Vec::new(),
+    ///     narration_job: None,
     ///     library_claim: None,
     ///     library_work: None,
     /// };
@@ -854,6 +855,7 @@ mod tests {
             words: 1,
             speakers_detected: false,
             transcripts: Vec::new(),
+            narration_job: None,
             library_claim: claim.map(|h| LibraryClaim {
                 transcript: TranscriptId::from_uuid(Uuid::from_u128(n)),
                 handle: h.to_owned(),

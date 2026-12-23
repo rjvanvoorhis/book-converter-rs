@@ -87,7 +87,7 @@ where
 {
     while let Some((job, work)) = queue.recv().await {
         match GetJob::new(jobs.clone()).run(job).await {
-            Ok(Some(found)) if matches!(found.state(), JobState::Queued) => {}
+            Ok(Some(found)) if matches!(found.job.state(), JobState::Queued) => {}
             // Cancelled while it waited (or otherwise no longer queued).
             Ok(_) => continue,
             // Its run reads the job too, and will fail cleanly if it can't.

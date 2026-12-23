@@ -2,7 +2,7 @@
 //!
 //! A page is answered from small data only: the `books` and `transcripts`
 //! summary columns (see [`crate::book`], [`crate::transcript`]), whether an
-//! `attributions` row exists, and the few-field JSON of `finalized_audio`,
+//! `attributions` row exists, the books' unfinished jobs, and the few-field JSON of `finalized_audio`,
 //! `library_entries` and `library_links`. Every lookup past the first is
 //! limited to the page's own books, so the work is proportional to the page
 //! size, not to the library or to how long any book is.
@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use app::ports::persistence::{
-    BookOverview, BookOverviews, BookOverviewsError, LibraryClaim, Page, PageRequest,
+    BookOverview, BookOverviews, BookOverviewsError, LibraryClaim, NarrationJob, Page, PageRequest,
     TranscriptOverview,
 };
 use domain::ids::{BookId, TranscriptId};
@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::{
     book::{parse_source, parse_tags},
+    job::narration_job,
     store::{SqliteStore, StoreError},
     transcript::{SummaryColumns, summary_from_columns},
 };
@@ -117,6 +118,36 @@ fn transcripts_for(
     Ok(by_book)
 }
 
+/// Which of the page's books have narration queued or running.
+fn narration_jobs_for(
+    conn: &Connection,
+    books: &[String],
+) -> Result<HashMap<String, NarrationJob>, StoreError> {
+    let sql = format!(
+        "SELECT book, data FROM jobs WHERE finished_at IS NULL AND book IN ({})",
+        placeholders(books.len())
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map(params_from_iter(books), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut by_book = HashMap::new();
+    for (book, json) in rows {
+        match narration_job(&json)? {
+            Some(NarrationJob::Running) => {
+                by_book.insert(book, NarrationJob::Running);
+            }
+            Some(NarrationJob::Queued) => {
+                by_book.entry(book).or_insert(NarrationJob::Queued);
+            }
+            None => {}
+        }
+    }
+    Ok(by_book)
+}
+
 fn page_of_overviews(
     conn: &Connection,
     page: PageRequest,
@@ -156,6 +187,7 @@ fn page_of_overviews(
     let ids: Vec<String> = books.iter().map(|b| b.0.clone()).collect();
 
     let mut transcripts = transcripts_for(conn, &ids)?;
+    let narration_jobs = narration_jobs_for(conn, &ids)?;
     let with_speakers: HashSet<String> = {
         let sql = format!(
             "SELECT id FROM attributions WHERE id IN ({})",
@@ -196,6 +228,7 @@ fn page_of_overviews(
                 words: u64::try_from(words).unwrap_or_default(),
                 speakers_detected: with_speakers.contains(&id),
                 transcripts: transcripts.remove(&book).unwrap_or_default(),
+                narration_job: narration_jobs.get(&id).copied(),
                 library_claim: claims.remove(&id),
                 library_work: works.remove(&id),
             })
